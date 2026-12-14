@@ -583,6 +583,7 @@ PAGE_SEED = [   # (닫힌 시각, 다시 열린 시각) — None = 못 봄(풍�
     ("2026-12-14 20:45", None),
     ("2026-12-15 04:54", None),     # 12/15 가원 님이 알려 준 닫힘 시각 (풍뎅이는 05:54에 켜서 그때 봄)
 ]
+PAGE_WRONG = {"2026-12-15 06:13:28"}    # 잘못 남은 '열림' 기록 (새로고침 실패를 열림으로 착각) → 통계에서 뺀다
 PAGE_FILE = "네이버_열림닫힘.jsonl"
 PAGE_ROOT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
 PC_NAME = re.sub(r"[^\w.-]", "_", platform.node() or "pc")     # 실행기가 쓰는 실행기록/<PC> 폴더 이름과 같게
@@ -612,6 +613,8 @@ def _page_load():
                     d = json.loads(ln)
                     if d.get("closed"):
                         closes.append((_page_ts(d["closed"]), bool(d.get("exact"))))
+                    if d.get("opened") in PAGE_WRONG:
+                        continue
                     if d.get("opened"):
                         opens.append((_page_ts(d["opened"]), bool(d.get("exact", True))))
                 except Exception:
@@ -4319,7 +4322,10 @@ class Worker(threading.Thread):
                 self.tell_closed(blocked_since)
             else:
                 self.saw_open(page)
-            if blocked_since is not None and not blocked_page(page.url):
+            # 12/15 06:13 실제: 새로고침이 실패(이동이 끊김)한 직후 주소가 잠깐 예약 주소라서 '풀렸어요'·🔓 알림이 잘못 나갔다(실제론 닫힘)
+            # → 방금(1.5초 안) 새로고침이 실패했으면 이번엔 판단하지 않는다. 다음 새로고침이 되면 그때 본다.
+            if (blocked_since is not None and not blocked_page(page.url)
+                    and time.time() - getattr(page, "_nav_fail", 0) > 1.5 and "booking.naver.com" in page.url):
                 self.log(f"{name}: 막힌 게 풀렸어요 ({(time.time() - blocked_since) / 60:.0f}분 만). 다시 빈자리를 살펴요.")
                 self.tell_opened()
                 # 12/14 18:38 실제: 다시 열린 예약 화면이 5초 뒤에야 입구로 넘어갔다(입장권이 없어서). 열릴 때는 쌓인 취소표가 한꺼번에
@@ -4825,6 +4831,7 @@ class Worker(threading.Thread):
             except Exception as e:
                 why = str(e).strip().splitlines()[0][:80] if str(e).strip() else ""
                 self.log(f"{name}: 새로고침 실패 ({e.__class__.__name__}{': ' + why if why else ''}) → 다음 차례에 다시 해요.")
+                page._nav_fail = time.time()        # 실패한 직후의 주소는 믿지 않는다 (아래 '막힌 게 풀렸어요' 판단)
 
     def save_sched(self, name, sched):
         """'데이터엔 빈자리, 화면엔 없음'일 때의 일정 데이터를 화면기록에 남긴다 (시간별 정보가 들었는지 보려고). 하루 5개까지."""
