@@ -774,7 +774,8 @@ def page_pattern(now=None):
 DIRECT_FIRE = True
 FIRE_FILE = "바로보내기_틀.json"     # BASE 아래 (이 PC에만 둔다: 이름·연락처·보안 값이 들어 있어 올리지 않음)
 FIRE_FAIL_MAX = 2                   # '마감' 말고 다른 오류가 이만큼 연달아 나면 이번 실행에선 끈다
-FIRE_WAIT = 6.5                     # 바로 보낸 요청이 끝나기를 기다리는 최대 시간 (시간 목록 1.5초 + 요청 1.5초×3). 보통 0.6초 안
+FIRE_WAIT = 7.5                     # 바로 보낸 요청이 끝나기를 기다리는 최대 시간 (시간 목록 1.5초 + 요청 1.5초×3). 보통 0.6초 안
+FIRE_RETRY_MS = 700                 # 시간 목록에 빈 시간이 아직 안 보일 때 다시 받아 보는 시간 (12/14 23:45: 0.3초쯤 늦게 반영됨)
 FIRE_TRIES = 3                      # 한 신호에 '마감'이면 다음 빈 시간으로 이어 보내는 횟수 (12/14 22:54: 23일·24일이 같이 열렸는데
                                     # 23일 '마감'에 2.7초를 쓰고 24일로 가서 둘 다 놓침 → 창 안에서 바로 다음 것으로)
 FIRE_JS = r"""async (a) => {
@@ -783,24 +784,33 @@ FIRE_JS = r"""async (a) => {
     try { const r = await fetch(rq.url, {method: 'POST', headers: rq.headers, body: JSON.stringify(body), credentials: 'include', signal: c.signal});
       let j = null; try { j = await r.json(); } catch (e) {} return {status: r.status, j: j || {}}; } finally { clearTimeout(tm); } };
   const hhmm = h => String(h.unitStartTime || '').slice(11, 16);
-  // 날짜별 시간 목록을 한꺼번에 받는다 (날짜가 여럿이어도 한 번 걸리는 시간)
-  const lists = await Promise.all(a.days.map(async day => {
-    const hb = JSON.parse(JSON.stringify(a.hourly.body)), sp = hb.variables.scheduleParams;
-    sp.startDateTime = day.date + 'T00:00:00+09:00'; sp.endDateTime = day.date + 'T00:00:00+09:00';
-    try { const hr = await post(a.hourly, hb, 1500);
-      const bs = ((hr.j.data || {}).schedule || {}).bizItemSchedule; return (bs && bs.hourly) || []; }
-    catch (e) { out.steps.push(day.date + ' 시간 목록 실패 ' + e); return null; } }));
-  out.hourly_ms = Math.round(performance.now() - T0);
-  const cands = [];
-  a.days.forEach((day, i) => {
-    const hs = lists[i]; if (!hs) return;
-    const free = hs.filter(h => h.isSaleDay !== false && h.isUnitSaleDay !== false && (h.unitStock || 0) > (h.unitBookingCount || 0) && h.slotId);
-    let c = [];
-    if (day.times.includes('*')) c = free; else for (const t of day.times) { const h = free.find(x => hhmm(x) === t); if (h) c.push(h); }
-    c = c.filter(h => !day.skip.includes(hhmm(h)));
-    if (!c.length) out.steps.push(day.date + ' 원하는 빈 시간 없음 (빈 시간: ' + (free.map(hhmm).join(',') || '없음') + ', 받은 칸 ' + hs.length + ')');
-    for (const h of c) cands.push({day, h});
-  });
+  // 날짜별 시간 목록을 한꺼번에 받는다 (날짜가 여럿이어도 한 번 걸리는 시간).
+  // 12/14 23:45 실제(12/20 21:00): 달력엔 빈자리가 떴는데 시간 목록은 그 순간 '빈 시간 없음', 0.37초 뒤 화면엔 보였다
+  // → 원하는 빈 시간이 안 보이면 포기하지 않고 a.retry_ms 동안 바로바로 다시 받는다.
+  let cands = [], round = 0;
+  while (true) {
+    round++; const steps = [];
+    const lists = await Promise.all(a.days.map(async day => {
+      const hb = JSON.parse(JSON.stringify(a.hourly.body)), sp = hb.variables.scheduleParams;
+      sp.startDateTime = day.date + 'T00:00:00+09:00'; sp.endDateTime = day.date + 'T00:00:00+09:00';
+      try { const hr = await post(a.hourly, hb, 1500);
+        const bs = ((hr.j.data || {}).schedule || {}).bizItemSchedule; return (bs && bs.hourly) || []; }
+      catch (e) { steps.push(day.date + ' 시간 목록 실패 ' + e); return null; } }));
+    if (out.hourly_ms == null) out.hourly_ms = Math.round(performance.now() - T0);
+    cands = [];
+    a.days.forEach((day, i) => {
+      const hs = lists[i]; if (!hs) return;
+      const free = hs.filter(h => h.isSaleDay !== false && h.isUnitSaleDay !== false && (h.unitStock || 0) > (h.unitBookingCount || 0) && h.slotId);
+      let c = [];
+      if (day.times.includes('*')) c = free; else for (const t of day.times) { const h = free.find(x => hhmm(x) === t); if (h) c.push(h); }
+      c = c.filter(h => !day.skip.includes(hhmm(h)));
+      if (!c.length) steps.push(day.date + ' 원하는 빈 시간 없음 (빈 시간: ' + (free.map(hhmm).join(',') || '없음') + ', 받은 칸 ' + hs.length + ')');
+      for (const h of c) cands.push({day, h});
+    });
+    out.steps = steps; out.rounds = round; out.found_ms = Math.round(performance.now() - T0);
+    if (cands.length || performance.now() - T0 > (a.retry_ms || 0)) break;
+    await new Promise(r => setTimeout(r, 30));
+  }
   for (const {day, h} of cands.slice(0, a.tries || 1)) {
     const body = JSON.parse(JSON.stringify(a.submit.body)), inp = body.variables.input;
     const tp = (inp.priceTypeJson && inp.priceTypeJson[0]) || {}, hp = (h.prices && h.prices[0]) || {}, np = {};
@@ -5357,7 +5367,7 @@ class Worker(threading.Thread):
             return None
         t0 = time.time()
         try:
-            r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"], "tries": FIRE_TRIES}), 7)
+            r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"], "tries": FIRE_TRIES, "retry_ms": FIRE_RETRY_MS}), 8)
         except Exception as e:
             r = {"err": f"{e.__class__.__name__}: {str(e)[:80]}", "steps": []}
         r = r or {}
@@ -5379,6 +5389,7 @@ class Worker(threading.Thread):
                 "보낼 시간을 못 찾음 (" + "; ".join(r.get("steps") or []) [:200] + (r.get("err") or "") + ")")
         self.log(f"{name}: ⚡ (바로 보내기) {r.get('label') or ', '.join(x['date'] for x in days)} → {what} · "
                  f"신호 뒤 {t0 - t_sig:.2f}초에 시작, 시간 목록 {r.get('hourly_ms')}ms"
+                 + (f" (다시 받기 {r.get('rounds')}번, {r.get('found_ms')}ms)" if (r.get('rounds') or 1) > 1 else "")
                  + (f", 요청 보냄 +{r.get('sent_ms')}ms, 응답 {r.get('ms')}ms" if sl else ""))
         if sl and not r.get("bookingId") and "RT47" not in codes:
             self.fire_fails = getattr(self, "fire_fails", 0) + 1
