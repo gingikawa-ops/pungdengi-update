@@ -775,6 +775,7 @@ DIRECT_FIRE = True
 FIRE_FILE = "바로보내기_틀.json"     # BASE 아래 (이 PC에만 둔다: 이름·연락처·보안 값이 들어 있어 올리지 않음)
 FIRE_FAIL_MAX = 2                   # '마감' 말고 다른 오류가 이만큼 연달아 나면 이번 실행에선 끈다
 FIRE_WAIT = 7.5                     # 바로 보낸 요청이 끝나기를 기다리는 최대 시간 (시간 목록 1.5초 + 요청 1.5초×3). 보통 0.6초 안
+OPEN_FIRE_GAP = 1.0                 # 오픈런: 바로 보내기를 다시 해 보는 최소 간격(초)
 FIRE_RETRY_MS = 700                 # 시간 목록에 빈 시간이 아직 안 보일 때 다시 받아 보는 시간 (12/14 23:45: 0.3초쯤 늦게 반영됨)
 FIRE_TRIES = 3                      # 한 신호에 '마감'이면 다음 빈 시간으로 이어 보내는 횟수 (12/14 22:54: 23일·24일이 같이 열렸는데
                                     # 23일 '마감'에 2.7초를 쓰고 24일로 가서 둘 다 놓침 → 창 안에서 바로 다음 것으로)
@@ -4330,6 +4331,12 @@ class Worker(threading.Thread):
                     elif ready == "closed":
                         self.screen_seen_by[name] = {"화면": "달력 없음 (예약오픈 안내나 오류 화면)"}
                     else:
+                        # 36차: 오픈런에서도 틀이 있으면 요청을 바로 보낸다 (창이 여러 개라도 한 번에 한 창만, 마지막 버튼 차례를 쥐고)
+                        of = getattr(self, "open_fire", None)
+                        if (ready and (of is None or of.done()) and not self.booked_by and not self.submitted
+                                and time.time() - getattr(self, "open_fire_at", 0) > OPEN_FIRE_GAP and self.fire_ready(page)):
+                            self.open_fire_at = time.time()
+                            self.open_fire = page._fire = asyncio.ensure_future(self.fire_open(name, page, cfg))
                         picked = await self.find_slot(page, cfg, None, name, DAY_WAIT_SEC if ready else 1.0,
                                                       OPEN_TIMES_WAIT, 2 if ready else 1, last_day)
                 else:
@@ -4448,7 +4455,7 @@ class Worker(threading.Thread):
                         asyncio.get_running_loop().run_in_executor(None, self.save_sched, name, sched)
             except Exception:
                 picked = None
-            if not open_mode and getattr(page, "_fire", None) is not None and not picked:
+            if getattr(page, "_fire", None) is not None and not picked:
                 # 35차: 화면에선 못 찾았어도 바로 보낸 요청이 됐을 수 있다 → 결과를 보고(최대 3.5초), 됐으면 아래에서 마무리
                 rf = await self.fire_result(page, FIRE_WAIT)
                 if rf and rf.get("bookingId"):
@@ -5344,7 +5351,7 @@ class Worker(threading.Thread):
             return None
         return t
 
-    async def fire_direct(self, name, page, cfg, dates, t_sig):
+    async def fire_direct(self, name, page, cfg, dates, t_sig, retry_ms=FIRE_RETRY_MS):
         """빈자리가 보인 날짜들의 시간 목록을 창 안에서 받아, 원하는 시간 하나에 예약 요청을 바로 보낸다. 결과 dict (못 보냈으면 slot 없음)."""
         tpl = self.fire_ready(page)
         if not tpl:
@@ -5367,7 +5374,7 @@ class Worker(threading.Thread):
             return None
         t0 = time.time()
         try:
-            r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"], "tries": FIRE_TRIES, "retry_ms": FIRE_RETRY_MS}), 8)
+            r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"], "tries": FIRE_TRIES, "retry_ms": retry_ms}), 8)
         except Exception as e:
             r = {"err": f"{e.__class__.__name__}: {str(e)[:80]}", "steps": []}
         r = r or {}
@@ -5399,6 +5406,30 @@ class Worker(threading.Thread):
         elif sl:
             self.fire_fails = 0
         return r
+
+    async def fire_open(self, name, page, cfg):
+        """오픈런용 바로 보내기: 원하는 날짜 전부를 대상으로, 마지막 버튼 차례(self.submitted)를 쥐고 보낸다 → 다른 창이 그 사이
+        마지막 버튼을 누르지 않는다(한 사람 한 번). 됐으면 booked_by를 바로 적는다."""
+        async with self.submit_lock:
+            if self.booked_by or self.submitted:
+                return None
+            self.submitted, self.submitted_slot = name, "(바로 보내기)"
+        r = None
+        try:
+            today = datetime.date.today()
+            dates = []
+            for m, d in (cfg.get("days") or [])[:8]:
+                m = m or today.month
+                y = today.year + (1 if m < today.month else 0)
+                dates.append(f"{y:04d}-{int(m):02d}-{int(d):02d}")
+            # 오픈런에선 다시 받기를 하지 않는다 (차례를 오래 쥐면 화면 누르기를 막음). 오픈런 시간 동안 1초에 한 번만.
+            r = await self.fire_direct(name, page, cfg, dates, time.time(), 0)
+            if r and r.get("bookingId"):
+                self.booked_by = name
+            return r
+        finally:
+            if self.submitted == name and not (r and r.get("bookingId")):
+                self.submitted = None
 
     async def finish_fire(self, name, page, cfg, picked, retries):
         """finish와 같되, 화면 쪽이 중간에 실패해도(예: 바로 보낸 요청이 먼저 잡아서 화면엔 '마감') 바로 보낸 요청이 됐으면 완료로 본다."""
