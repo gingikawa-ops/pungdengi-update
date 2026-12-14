@@ -99,20 +99,13 @@ class SideItem(tk.Frame):
 
 
 def brand(side):
-    """메뉴 맨 위 이름표: 캐러멜색 둥근 타일 + 풍뎅이."""
+    """메뉴 맨 위 이름: 풍뎅이 (글자만. 12/14 깅이 님: 네모 로고는 빼기)"""
     box = tk.Frame(side, background=U.SIDEBAR)
-    box.pack(fill="x", padx=U.px(22), pady=(U.px(26), U.px(24)))
-    size = U.px(38)
-    tile = tk.Canvas(box, width=size, height=size, background=U.SIDEBAR, highlightthickness=0, bd=0)
-    tile.pack(side="left")
-    U.round_rect(tile, 0, 0, size, size, U.px(11), U.MANE, U.SIDEBAR)
-    tile.create_text(size // 2, size // 2, text="풍", fill="#FFFFFF", font=U.font(15, "semibold"))
-    words = tk.Frame(box, background=U.SIDEBAR)
-    words.pack(side="left", padx=(U.px(12), 0))
-    tk.Label(words, text="풍뎅이", background=U.SIDEBAR, foreground=U.SIDE_TITLE,
-             font=U.font(16, "semibold")).pack(anchor="w")
-    tk.Label(words, text="취소표 · 오픈런 · 녹화", background=U.SIDEBAR, foreground=U.SIDE_TXT,
-             font=U.font(8)).pack(anchor="w")
+    box.pack(fill="x", padx=U.px(26), pady=(U.px(26), U.px(24)))
+    tk.Label(box, text="풍뎅이", background=U.SIDEBAR, foreground=U.SIDE_TITLE,
+             font=U.font(18, "semibold")).pack(anchor="w")
+    tk.Label(box, text="취소표 · 오픈런 · 녹화", background=U.SIDEBAR, foreground=U.SIDE_TXT,
+             font=U.font(8)).pack(anchor="w", pady=(U.px(2), 0))
 
 
 class MainApp:

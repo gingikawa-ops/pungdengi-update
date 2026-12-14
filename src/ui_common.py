@@ -29,7 +29,6 @@ ACCENT = "#84633F"      # 주 버튼·선택 (구운 캐러멜)
 ACCENT_HOVER = "#957250"
 ACCENT_SOFT = "#F6EFE6"  # 연한 캐러멜 바탕 (칩·진행 중 표시)
 ACCENT_MID = "#E9DBC9"   # 고른 칩 (지금 열린 것 말고)
-MANE = "#A07E52"        # 풍뎅이 갈기색 (이름표 타일)
 BLUSH = "#F0AFBB"       # 볼터치 핑크 (포인트로 조금만)
 BLUSH_SOFT = "#FCEDEF"
 SIDEBAR = "#2B231C"     # 왼쪽 메뉴 (진한 에스프레소)
