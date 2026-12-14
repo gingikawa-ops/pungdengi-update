@@ -1,6 +1,6 @@
 {
- "version": "2026-12-14 22:12 3e84a53",
- "commit": "8e4fa467182319b3bf2a58ed4991f4c265d8d8a8",
+ "version": "2026-12-14 22:25 0795948",
+ "commit": "cb04e1ab8985c4d426e277edfc3d928c950a53ad",
  "files": {
   "icon.ico": "12d74aba7d35b1da9318d36c3f6b5731a32bcaf9c81c6d3f1161a5fd0b1d086f",
   "src/app_main.py": "7a04cb9cd4f348923696bdd5e11b9f8b706079e04d14a70c69a23870c968432a",
@@ -16,7 +16,7 @@
   "src/naver_core.py": "80232fb4c5e84c9d618450b440fed0837a1848142af06ebcb534f8e6f109e373",
   "src/naver_pick.py": "fc626cb662d70e056948f4edc4aabe7ddb437aa188a84f88bd3583fc130a8279",
   "src/popcon_core.py": "aaf03252a51fc41d4711cadd15b4beb941c8ec54ee8c4596c48ab53f692168e8",
-  "src/self_update.py": "156e8bce792cacb95fbf970f0bd23870bbd775a9b6f36db65d4bb741a129f725",
+  "src/self_update.py": "906c107f3fe6ab0e7b3b0b4b21c6c19ae9ac0a93c70e3e83705ff2a38960173d",
   "src/snap.py": "8b749b95f4affef0b3f1f1c2e41ca94ec1d7ecd5e59d33ef2dc6cd2f97868ccc",
   "src/tab_cgv.py": "b3a50266cb76787b14a3df9ae7e24658000b540d3543c193b2acabac29575d90",
   "src/tab_mega.py": "de3e3d5bd1018a5446e4a587d4224dd9c93948f650f6efd0af993336cbabd429",
