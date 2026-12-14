@@ -2983,6 +2983,13 @@ class Worker(threading.Thread):
                                     "if (r.test(a.textContent || '')) { a.click(); return true; } return false; }", REQUEUE_RE.pattern)
             except Exception:
                 pass
+        # 34차: 누른 뒤 입구로 넘어가기 전에 돌아가면 예약 화면에서 헛되이 찾느라 1.2초를 썼다(가짜 서버 +30.9 → 입구 누름 +32.2)
+        # → 입구로 넘어갈 때까지 잠깐(최대 0.5초) 보고, 안 넘어가면 입구 주소로 바로 간다
+        t0 = time.time()
+        while time.time() - t0 < 0.5 and not waiting_kind(page.url):
+            await asyncio.sleep(0.02)
+        if not waiting_kind(page.url):
+            await self.goto_gate(name, page, "입장권 무효")
         self.entered_at.pop(name, None)
         self.ticket_end.pop(name, None)
         telegram_bg("❌ 대기열 입장권(20분)이 만료돼 예약이 안 됐어요. 순번을 다시 받고 계속 살펴요.", self.log)
