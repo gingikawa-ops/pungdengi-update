@@ -13,7 +13,8 @@ CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 
 def _chip(parent, text, cmd, width=7):
     b = tk.Label(parent, text=text, width=width, background=OFF_BG, foreground=OFF_FG, cursor="hand2",
-                 font=(U.FONT, 9), padx=2, pady=4)
+                 font=U.font(9, "medium"), padx=2, pady=4, highlightthickness=1,
+                 highlightbackground=U.CHIP_LINE, highlightcolor=U.CHIP_LINE)
     b.bind("<Button-1>", lambda e: cmd())
     return b
 

@@ -17,18 +17,19 @@ DESKTOP = Path(os.path.expanduser("~")) / "Desktop"
 # ---- 색: 풍뎅이 테마 (크림 바탕 · 구운 캐러멜 브라운 · 볼터치 핑크) ----
 # 2026-12-14 깅이 님: 치이카와의 풍뎅이처럼 따뜻한 브라운·크림·연분홍을, 고급스럽고 오래 써도 질리지 않게.
 # 색은 여기서만 정한다. 화면 코드에는 색 글자를 직접 쓰지 말고 이 이름을 쓴다.
-BG = "#FAF7F2"          # 내용 배경 (따뜻한 크림)
+BG = "#F3ECE2"          # 내용 배경 (따뜻한 크림)
 CARD = "#FFFFFF"        # 카드
-WELL = "#FBF8F4"        # 카드 안 오목한 칸 (기록창 등)
-BORDER = "#ECE4DA"      # 카드 테두리
-LINE = "#F2ECE4"        # 카드 안 얇은 구분선
+WELL = "#F8F2EA"        # 카드 안 오목한 칸 (기록창 등)
+BORDER = "#D9CBB9"      # 카드 테두리
+LINE = "#E8DDCF"        # 카드 안 얇은 구분선
 TEXT = "#2B231C"        # 글자 (에스프레소)
-SUB = "#7A6B5E"         # 설명 글자
-MUTED = "#AB9D90"       # 더 흐린 글자
+SUB = "#665749"         # 설명 글자
+MUTED = "#978778"       # 더 흐린 글자
 ACCENT = "#84633F"      # 주 버튼·선택 (구운 캐러멜)
 ACCENT_HOVER = "#957250"
-ACCENT_SOFT = "#F6EFE6"  # 연한 캐러멜 바탕 (칩·진행 중 표시)
-ACCENT_MID = "#E9DBC9"   # 고른 칩 (지금 열린 것 말고)
+ACCENT_SOFT = "#F0E3D2"  # 연한 캐러멜 바탕 (칩·진행 중 표시)
+ACCENT_MID = "#D9BE9C"
+CHIP_LINE = "#CDB89F"   # 칩(날짜·시간 칸) 테두리   # 고른 칩 (지금 열린 것 말고)
 BLUSH = "#F0AFBB"       # 볼터치 핑크 (포인트로 조금만)
 BLUSH_SOFT = "#FCEDEF"
 SIDEBAR = "#2B231C"     # 왼쪽 메뉴 (진한 에스프레소)
@@ -810,7 +811,7 @@ def page_header(parent, title, sub):
 
 class StatusPill(tk.Canvas):
     """상태 표시 알약 (대기/실행 중/완료). 점 + 글자, 둥근 바탕."""
-    COLORS = {"idle": ("#F3EEE8", SUB), "run": (ACCENT_SOFT, ACCENT), "ok": (OK_SOFT, OK),
+    COLORS = {"idle": ("#EBE1D5", SUB), "run": (ACCENT_SOFT, ACCENT), "ok": (OK_SOFT, OK),
               "warn": (WARN_SOFT, WARN), "err": (ERR_SOFT, ERR)}
 
     def __init__(self, master, text="대기", kind="idle"):

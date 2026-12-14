@@ -905,6 +905,16 @@ def req_shape(url, body):
     return f"{op} @{path}: " + ", ".join(out)
 
 
+def gate_from(url):
+    """예약 주소(…/bizes/<업체>/items/<상품>)로 대기순번 입구 주소를 만든다. 모양이 다르면 None."""
+    m = re.search(r"booking\.naver\.com/booking/\d+/bizes/(\d+)/items/(\d+)", url or "")
+    if not m:
+        return None
+    scheme = "http" if (url or "").startswith("http://") else "https"      # 가짜 서버는 http
+    return (f"{scheme}://waiting.booking.naver.com/bizes/{m.group(1)}/items/{m.group(2)}/waiting"
+            "?bookingReturnUrl=https%3A%2F%2Fbooking.naver.com")
+
+
 def waiting_kind(url):
     """네이버 대기 주소면 'gate'(대기순번 발급 화면 …/waiting) / 'queue'(순번 받고 기다리는 화면 …/entrance) / 그 밖은 None.
     11/30 녹화: waiting.booking.naver.com/bizes/1595334/items/8255196/waiting → [예약하기] → …/entrance('잠시 대기중입니다')."""
@@ -2914,13 +2924,18 @@ class Worker(threading.Thread):
 
     async def goto_gate(self, name, page, why):
         """기억해 둔 입구(대기순번 발급) 주소로 바로 간다. 모르면 False."""
-        url = getattr(self, "gate_url", None)
+        url, made = getattr(self, "gate_url", None), False
+        if not url:
+            # 33차: 풍뎅이를 껐다 켜면 입구 주소를 잊어서, 다시 열릴 때 사이트가 보내 주길 5초 기다렸다(12/14 18:38).
+            # 실제 입구 주소 모양(12/14 15:00 기록): waiting.booking.naver.com/bizes/<업체>/items/<상품>/waiting?bookingReturnUrl=https://booking.naver.com
+            url, made = gate_from(self.home.get(name) or page.url), True
         if not url or page.is_closed():
             return False
         try:
             t = time.time()
             await page.goto(url, wait_until="commit", timeout=10000)
-            self.log(f"{name}: 🎫 입구 기록 · {why} → 사이트가 보내 주길 기다리지 않고 바로 입구로 ({time.time() - t:.2f}초)")
+            self.log(f"{name}: 🎫 입구 기록 · {why} → 사이트가 보내 주길 기다리지 않고 바로 입구로 ({time.time() - t:.2f}초"
+                     + (", 주소는 예약 주소로 만듦" if made else "") + f") → 지금 주소 종류: {waiting_kind(page.url) or '입구 아님'}")
             return True
         except Exception as e:
             self.log(f"{name}: 입구로 바로 가기 실패 ({type(e).__name__}) → 새로고침으로 해요.")
