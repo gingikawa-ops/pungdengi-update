@@ -1,0 +1,2065 @@
+"""
+CGV 자동 예매 (설정 창에서 극장/영화/날짜/시간대/좌석 선택) + 토스 QR 텔레그램 전송
+- 실행하면 크롬이 뜨고 설정 창이 열립니다. 고른 설정은 cgv_settings.json 에 저장돼 다음에 그대로 나와요.
+- 아래 설명은 기본값(어벤져스: 둠스데이 / 용산 IMAX / 19·20일) 기준이에요.
+------------------------------------------------------------------
+- '극장별 예매' 화면 용산아이파크몰에서 19일 <-> 20일 날짜 버튼을 번갈아 눌러 상영표를 새로고침합니다.
+  (두 날짜는 이미 다른 영화 상영이 있어서 버튼이 눌러져요. 어벤져스 회차가 뜨는 순간 바로 잡음)
+- 가끔 16·17·18일도 눌러 보고, 어벤져스가 뜨면 "곧 19·20일 열림" 텔레그램 알림을 보냅니다.
+- 예매 규칙:
+    회차   : 13:00~15:00 시작 회차 우선 -> 그다음 15:00 이후 회차 (13시 이전 회차는 예매 안 함)
+    좌석   : 중앙 블럭(통로로 나뉜 가운데 블럭)만, 2연석만 (떨어진 자리 / 1석은 절대 안 함)
+             중앙 블럭 안에서도 8·9·10번(정중앙) 우선
+    열     : H > G > F > I > J > E  (이 열이 아니면 예매 안 함)
+    장애인석은 절대 선택하지 않습니다.
+- 자리를 잡으면 결제수단 toss / 전체 약관 동의 / 결제하기까지 누르고 토스 QR을 텔레그램으로 보냅니다.
+  결제가 끝나면 종료(MAX_BOOKINGS), 시간이 지나면 다시 감시로 돌아갑니다.
+
+설치 (처음 한 번):
+    pip install playwright
+    python -m playwright install chromium
+
+실행:
+    python cgv_avengers_imax_watch.py
+"""
+
+import datetime
+import re
+import sys
+import json
+import time
+
+import cgv_gui
+from cgv_gui import hall_match
+from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PwTimeout
+
+# ============================== 설정 ==============================
+MOVIE_KEYWORD = "둠스데이"        # 영화 제목에 이 글자가 들어간 영화 ('어벤져스: 둠스데이')
+SCREEN_KEYWORD = "IMAX"          # 상영관 이름에 이 글자가 들어간 회차만
+DATES = ["20261219", "20261220"] # 감시·예매할 날짜 (이 두 날짜 버튼을 번갈아 눌러 새로고침)
+SIGNAL_DATES = ["20261216", "20261217", "20261218"]
+                                 # 예매 신호용 날짜: 여기에 어벤져스가 뜨면 곧 19·20일도 열린다는 뜻이라
+                                 # 텔레그램으로 알려줘요 (예매는 안 함)
+SIGNAL_EVERY = 5                 # 19·20일을 이 횟수만큼 새로고침할 때마다 신호용 날짜 하나를 확인
+
+THEATERS = [
+    {"name": "용산아이파크몰", "site_no": "0013"},
+]
+
+# 회차 시간 우선순위 (시작 시각 "HHMM", 이 구간 밖 회차는 예매 안 함)
+#   1순위: 13:00 ~ 15:00 시작 / 2순위: 15:00 이후 시작
+TIME_TIERS = [("1300", "1500"), ("1501", "2959")]
+# 새벽 회차 빼기: 이 구간 [시작, 끝)에 시작하는 회차는 예매 안 함 (CGV의 '2430' 같은 표기는 '0030'으로 보고 비교).
+# None 이면 끔. 2026-12-09 가원 님 요청, 기본 00:00~06:00
+NIGHT_SKIP = ("0000", "0600")
+
+# 좌석 조건
+SEATS_N = 2                      # 무조건 2연석
+ROW_PRIORITY = "HGFIJE"          # 열 우선순위 (여기 없는 열은 예매 안 함)
+CENTER_SEATS = (22, 23)          # 정중앙 좌석 번호 (2연석이 전부 이 안이면 최우선: 22-23)
+                                 # 그다음은 22.5에 가까운 순 (21-22 / 23-24 -> 20-21 / 24-25 ...)
+CENTER_BLOCK = (16, 29)          # 중앙 블럭 좌석 번호 범위 (용산 IMAX: 3~14 | 16~29 | 31~42, 2026-11-29 확인)
+                                 # None 으로 두면 좌석 데이터의 통로 정보로 자동 계산
+CENTER_FIRST = True              # True : 정중앙(22-23) 2연석을 열 순서(H>G>F>I>J>E)로 먼저 다 찾고,
+                                 #        없으면 중앙 블럭의 나머지 2연석을 열 순서로
+                                 # False: 열 순서가 먼저 (H열 중앙블럭 아무 자리 > G열 정중앙)
+DATE_BEFORE_SEAT = False         # True면 같은 시간 순위 안에서 19일이 좌석보다 우선. False면 좌석이 더 좋은 쪽이 우선
+
+MAX_TRIES = 3                    # 같은 회차·좌석에서 실패하면 최대 몇 번까지 다시 시도할지
+SHEET_SETTLE_MS = 100            # '결제 전 확인' 안내창이 뜬 뒤 [결제하기]를 누르기 전 기다리는 시간(ms)
+SEAT_PICK_TRIES = 3              # 좌석창에서 '이미 예매 중'이 뜨면 다른 자리로 몇 번까지 바로 다시 고를지
+PERSON_LABELS = ["일반", "성인"]   # 인원 선택에서 누를 종류 (앞에서부터 찾음)
+GO_TO_TOSS_QR = True             # 안내창 [결제하기] -> 결제수단 toss -> 전체 약관 동의 -> [N원 결제하기]
+                                 # -> 토스 QR코드를 텔레그램으로 전송 (휴대폰으로 스캔해서 직접 결제)
+QR_RESEND_MIN = 3                # QR을 보낸 뒤 결제를 기다리는 시간(분). 지나면 자리를 놓고 감시로 돌아감
+MAX_BOOKINGS = 1                 # 결제 완료 1건이면 끝 (0 = 끝없이 계속)
+POLL_SEC = 1.0                   # 날짜 하나 새로고침 간격(초)
+SLOW_POLL_SEC = 1.0              # 오류가 잦을 때 잠시 쓰는 간격
+SLOW_AFTER_ERRORS, SLOW_WINDOW_SEC, SLOW_FOR_SEC = 3, 300, 600   # 5분 안에 오류 3번 → 10분 동안 천천히
+RELOAD_WHEN_CLOSED_SEC = 30      # 날짜가 아직 안 열렸을 때 화면을 새로 여는 간격(초)
+CLOSED_CHECK_SEC = 5             # 12/14 가원 님: 안 열린 날짜는 감시 차례를 쓰지 않고 건너뛰고,
+                                 # 이 간격(초)마다 날짜 목록만 가볍게 받아 열렸는지 확인 → 열리면 바로 감시에 넣음
+FULL_RECHECK_EVERY = 30          # 날짜마다 이 횟수만큼 볼 때마다 그 날짜의 모든 회차 좌석을 다시 확인
+PRIO_DATES_N = 0                 # 12/10 가원 님: 모든 날짜를 똑같이 (0). 날짜가 많을 때 앞쪽 날짜 이만큼은 매번, 나머지는 두 번에 한 번씩 확인
+                                 # (날짜 버튼 누르는 간격·횟수는 그대로라 요청 수는 같다. 0이면 모든 날짜를 똑같이)
+                                 # 2026-12-09: 날짜 6개면 한 바퀴 4.5초 → 앞 2개는 3초마다, 나머지는 6초마다
+RELOAD_PAGE_EVERY_MIN = 20       # 이 시간(분)마다 극장별 예매 화면을 새로 열기
+SUBTITLE_FILTER = None           # None = 상관없음, "자막" 또는 "더빙"
+WHEEL_SALFRM = "04"              # 좌석 데이터에서 장애인석 판매형태 코드
+PROFILE_DIR = "./cgv_profile"    # 로그인 상태가 저장되는 폴더 (치이카와 때 로그인 그대로 사용)
+BROWSER_CHANNEL = "chrome"       # 크롬이 설치돼 있으면 "chrome", 아니면 None
+
+# 알림: 텔레그램·디스코드 중 secret_config.py에 설정된 곳으로 (없으면 알림만 꺼진다, tg_send.py)
+TELEGRAM_TEST_ON_START = False   # 시작할 때 테스트 알림 한 번 보내기 (가원 님: 실행 알림은 안 보냄)
+KEEP_AWAKE = True                # 프로그램이 켜져 있는 동안 PC가 절전으로 안 들어가게 (화면은 꺼져도 됨)
+BEEP_ON = False                  # 소리 알림 (밤에 조용히 하려면 False, 텔레그램 알림은 그대로)
+
+TEST_MODE = False                # (이번 스크립트에선 사용 안 함)
+TEST_START_DELAY_SEC = 0
+# =================================================================
+
+
+def _rotation():
+    """번갈아 새로고침할 (극장, 날짜, 새로고침용인지) 목록.
+    하나뿐이면 새로고침이 되도록 다음 날을 같이 눌러줍니다 (그 날짜는 감시하지 않음)."""
+    items = [(th, d, bool(th.get("refresh_only"))) for th in THEATERS for d in DATES]
+    if len(items) == 1:      # 극장이 하나뿐이면
+        th, d, _ = items[0]
+        nxt = (datetime.datetime.strptime(d, "%Y%m%d") + datetime.timedelta(days=1)).strftime("%Y%m%d")
+        items.append((th, nxt, True))
+    return items
+
+
+ROTATION = _rotation()
+
+
+def rotation_for(cycle, opened):
+    """이번 바퀴에 볼 (극장, 날짜, 새로고침용) 목록. 감시 날짜가 다 열렸고 날짜가 많으면
+    앞쪽 PRIO_DATES_N개는 매번, 나머지는 반씩 번갈아 본다 (한 바퀴가 짧아져 앞쪽 날짜를 더 자주 본다)."""
+    real = [x for x in ROTATION if not x[2]]
+    if (PRIO_DATES_N <= 0 or len(real) != len(ROTATION) or len(real) < PRIO_DATES_N + 2
+            or not all(x[1] in opened for x in real)):
+        return ROTATION
+    prio, rest = real[:PRIO_DATES_N], real[PRIO_DATES_N:]
+    half = (len(rest) + 1) // 2
+    return prio + (rest[:half] if cycle % 2 == 0 else rest[half:])
+
+SETTINGS_FILE = "cgv_settings.json"
+LOGIN = {"id": "", "pw": ""}          # 설정 창에서 받은 로그인 정보 (메모리에만)
+
+
+def current_settings():
+    return {
+        "theater_name": THEATERS[0]["name"], "site_no": THEATERS[0]["site_no"],
+        "movie_keyword": MOVIE_KEYWORD, "screen_keyword": SCREEN_KEYWORD,
+        "dates": DATES, "signal_dates": SIGNAL_DATES, "time_tiers": [list(t) for t in TIME_TIERS],
+        "night_skip": list(NIGHT_SKIP) if NIGHT_SKIP else None,
+        "seats_n": SEATS_N, "row_priority": ROW_PRIORITY,
+        "center_block": list(CENTER_BLOCK) if CENTER_BLOCK else None, "center_seats": list(CENTER_SEATS),
+        "center_first": CENTER_FIRST, "date_before_seat": DATE_BEFORE_SEAT,
+        "beep_on": BEEP_ON, "max_bookings": MAX_BOOKINGS, "poll_sec": POLL_SEC,
+    }
+
+
+def load_settings():
+    import json
+    import os
+    s = current_settings()
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            with open(SETTINGS_FILE, encoding="utf-8") as f:
+                s.update(json.load(f))
+        except Exception as e:
+            print(f"[{now()}] 설정 파일을 못 읽어서 기본값을 써요: {e}")
+    return s
+
+
+def use_job(s):
+    """설정 값을 프로그램 설정에 반영합니다 (감시 목록의 항목을 바꿀 때마다)."""
+    global THEATERS, MOVIE_KEYWORD, SCREEN_KEYWORD, DATES, SIGNAL_DATES, TIME_TIERS, SEATS_N, ROW_PRIORITY
+    global CENTER_BLOCK, CENTER_SEATS, CENTER_FIRST, DATE_BEFORE_SEAT, BEEP_ON, MAX_BOOKINGS, ROTATION, POLL_SEC
+    global NIGHT_SKIP
+    THEATERS = [{"name": s["theater_name"], "site_no": s["site_no"]}]
+    MOVIE_KEYWORD, SCREEN_KEYWORD = s["movie_keyword"], s["screen_keyword"]
+    DATES, SIGNAL_DATES = list(s["dates"]), list(s.get("signal_dates") or [])
+    TIME_TIERS = [tuple(t) for t in s["time_tiers"]]
+    ns = s.get("night_skip", ("0000", "0600"))      # 예전 설정 파일엔 없음 -> 기본값(켜짐)
+    NIGHT_SKIP = tuple(ns) if ns else None
+    SEATS_N, ROW_PRIORITY = int(s["seats_n"]), s["row_priority"]
+    CENTER_BLOCK = tuple(s["center_block"]) if s.get("center_block") else None
+    CENTER_SEATS = tuple(s["center_seats"])
+    CENTER_FIRST, DATE_BEFORE_SEAT = bool(s["center_first"]), bool(s["date_before_seat"])
+    BEEP_ON, MAX_BOOKINGS = bool(s["beep_on"]), int(s["max_bookings"])
+    POLL_SEC = max(0.3, float(s.get("poll_sec", POLL_SEC)))
+    ROTATION = _rotation()
+    CENTER_INFO.clear()
+    CENTER_WARNED.clear()
+
+
+def apply_settings(s):
+    """처음 한 번: 설정을 반영하고, 로그인 정보를 받고, 파일로 저장합니다."""
+    import json
+    use_job(s)
+    LOGIN["id"], LOGIN["pw"] = s.get("login_id", ""), s.get("login_pw", "")
+    saved = current_settings()
+    if s.get("save_login") and LOGIN["id"]:
+        from cgv_gui import encrypt_pw
+        saved["login_id"] = LOGIN["id"]
+        try:
+            saved["login_pw_enc"] = encrypt_pw(LOGIN["pw"])   # 이 PC·이 윈도우 계정에서만 풀 수 있음
+        except Exception:
+            saved["login_pw_enc"] = ""
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(saved, f, ensure_ascii=False, indent=2)
+    tiers = ", ".join(f"{i + 1}순위 {lo[:2]}:{lo[2:]}~" + (f"{hi[:2]}:{hi[2:]}" if hi < "2900" else "")
+                      for i, (lo, hi) in enumerate(TIME_TIERS))
+    print(f"[{now()}] 설정: {THEATERS[0]['name']} / '{MOVIE_KEYWORD}' {SCREEN_KEYWORD or '(전체 상영관)'} / "
+          f"{', '.join(d[4:6] + '/' + d[6:] for d in DATES)} / {tiers}"
+          + (f" / 새벽 {NIGHT_SKIP[0][:2]}:{NIGHT_SKIP[0][2:]}~{NIGHT_SKIP[1][:2]}:{NIGHT_SKIP[1][2:]} 시작 회차 빼기"
+             if NIGHT_SKIP else " / 새벽 회차 빼기 꺼짐") + "\n"
+          f"            좌석 {SEATS_N}연석, 열 {'>'.join(ROW_PRIORITY)}, "
+          f"범위 {('%d~%d번' % CENTER_BLOCK) if CENTER_BLOCK else '자동(가운데 블럭)'}, "
+          f"정중앙 {','.join(map(str, CENTER_SEATS))}, 감시 간격 {POLL_SEC}초")
+CUR = {"site": None, "date": None}   # 지금 화면에 떠 있는 극장·날짜
+
+BASE = "https://cgv.co.kr"
+CINEMA_URL = BASE + "/cnm/movieBook/cinema"
+
+SEAT_JS = """
+async ({site, d, scns, seq}) => {
+  const r = await fetch(`/api/v1/booking/searchIfSeatData?coCd=A420&siteNo=${site}&scnYmd=${d}&scnsNo=${scns}&scnSseq=${seq}`, {credentials: 'include'});
+  const j = JSON.parse(await r.text());
+  return j.data.items[0].seats.map(x => ({
+    row: x.seatRowNm, no: +x.seatNo, loc: x.seatLocNo,
+    kind: x.stkndCd, stus: x.seatStusCd, sale: x.seatSaleYn,
+    lp: x.leftPwayYn, rp: x.rghtPwayYn,
+    wheel: x.seatSalfrmCd === '04' || /장애|휠체어/.test(String(x.stkndNm) + String(x.seatSalfrmNm || ''))
+  }));
+}
+"""
+
+THEATER_STATE_JS = """
+(name) => {
+  const b = [...document.querySelectorAll('button[class*="roundtab_tabTitle"]')]
+    .find(x => x.textContent.trim() === name)
+    || [...document.querySelectorAll('button[class*="roundtab_tabTitle"]')]
+    .find(x => x.textContent.trim().includes(name));
+  if (!b) return 'missing';
+  const slide = b.closest('[class*="swiper-slide"]') || b;
+  const on = /active|selected|on\\b/i.test(String(slide.className) + ' ' + String(b.className))
+             || b.getAttribute('aria-selected') === 'true';
+  return on ? 'selected' : 'present';
+}
+"""
+
+CLICK_THEATER_JS = """
+(name) => {
+  const b = [...document.querySelectorAll('button[class*="roundtab_tabTitle"]')]
+    .find(x => x.textContent.trim() === name)
+    || [...document.querySelectorAll('button[class*="roundtab_tabTitle"]')]
+    .find(x => x.textContent.trim().includes(name));
+  if (!b) return false;
+  b.click();
+  return true;
+}
+"""
+
+CLICK_DATE_JS = """
+(dd) => {
+  const b = [...document.querySelectorAll('button[class*="dayScroll_scrollItem"]')]
+    .find(x => (x.querySelector('[class*="dayScroll_number"]')?.textContent.trim() || '') === dd);
+  if (!b || b.disabled) return false;
+  b.click();
+  return true;
+}
+"""
+
+DATE_READY_JS = """
+(dd) => {
+  // 누르지 않고 그 날짜 버튼이 눌러지는지만 본다 (안 열린 날짜 건너뛰기용, 요청 없음)
+  const b = [...document.querySelectorAll('button[class*="dayScroll_scrollItem"]')]
+    .find(x => (x.querySelector('[class*="dayScroll_number"]')?.textContent.trim() || '') === dd);
+  return !!b && !b.disabled;
+}
+"""
+
+CLICK_OTHER_DATE_JS = """
+(dd) => {
+  // dd 가 아닌, 눌러지는 아무 날짜 버튼 (새로고침용)
+  const b = [...document.querySelectorAll('button[class*="dayScroll_scrollItem"]')]
+    .find(x => !x.disabled && (x.querySelector('[class*="dayScroll_number"]')?.textContent.trim() || '') !== dd);
+  if (!b) return false;
+  b.click();
+  return true;
+}
+"""
+
+FIND_TIME_JS = """
+({movie, screen, hall, hhmm, click}) => {
+  const acc = [...document.querySelectorAll('[class*="accordion_container"]')]
+    .find(a => a.textContent.includes(movie));
+  if (!acc) return 'no-movie';
+  // '5관'이 '15관'에 걸리지 않게: 숫자로 시작하는 이름은 바로 앞이 숫자면 다른 관
+  const has = (t, k) => {
+    for (let i = t.indexOf(k); i >= 0; i = t.indexOf(k, i + 1))
+      if (!(/^\\d/.test(k) && i > 0 && /\\d/.test(t[i - 1]))) return true;
+    return false;
+  };
+  const wraps = [...acc.querySelectorAll('[class*="screenInfo_contentWrap"]')];
+  const strict = wraps.filter(c => has(c.textContent, screen));
+  let cands = (strict.length ? strict : wraps.filter(c => c.textContent.includes(screen)))
+    .flatMap(c => [...c.querySelectorAll('button[class*="screenInfo_timeLink"]')])
+    .filter(b => b.textContent.trim().startsWith(hhmm));
+  if (cands.length > 1 && hall) {
+    const byHall = cands.filter(b => has(b.textContent, hall)
+      || has(b.closest('[class*="screenInfo_contentWrap"]')?.textContent || '', hall));
+    if (byHall.length) cands = byHall;
+  }
+  const btn = cands[0];
+  if (!btn) return 'no-time';
+  if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.textContent.includes('매진')) return 'soldout';
+  if (click) btn.click();
+  return 'ok';
+}
+"""
+
+SELECT_COUNT_JS = """
+({n, names}) => {
+  // 1) '일반' 같은 글자를 가진 요소를 찾고, 2) 숫자 버튼(1~8)이 들어있는 가장 가까운 줄을 찾아
+  // 3) 그 줄에서 n 버튼을 누릅니다. 못 찾으면 화면에 있는 인원 종류를 알려줍니다.
+  const numBtns = el => [...el.querySelectorAll('button')].filter(b => /^\\d+$/.test(b.textContent.trim()));
+  const leaves = [...document.querySelectorAll('body *')]
+    .filter(e => e.children.length === 0 || e.matches('[class*="label"]'));
+  for (const name of names) {
+    const labels = leaves.filter(e => {
+      const t = e.textContent.replace(/\\s|\\?/g, '');
+      return t === name;
+    });
+    for (const label of labels) {
+      let row = label.parentElement;
+      for (let i = 0; i < 5 && row; i++, row = row.parentElement) {
+        const btns = numBtns(row);
+        if (btns.length >= 2 && btns.length <= 12) {
+          const b = btns.find(x => x.textContent.trim() === String(n));
+          if (!b) break;
+          if (b.disabled || b.getAttribute('aria-disabled') === 'true') return {ok: false, why: name + ' ' + n + '번 버튼이 비활성화돼 있음'};
+          b.click();
+          return {ok: true, name};
+        }
+      }
+    }
+  }
+  // 진단용: 숫자 버튼 줄마다 앞에 있는 글자
+  const rows = [];
+  for (const b of [...document.querySelectorAll('button')].filter(b => b.textContent.trim() === '1')) {
+    let row = b.parentElement;
+    for (let i = 0; i < 4 && row; i++, row = row.parentElement) {
+      const txt = row.textContent.replace(/\\d/g, '').replace(/\\s+/g, ' ').trim();
+      if (numBtns(row).length >= 2 && txt) {
+        rows.push(txt.slice(0, 20));
+        break;
+      }
+    }
+  }
+  return {ok: false, why: '인원 종류를 못 찾음', rows};
+}
+"""
+
+COUNT_STATE_JS = """
+({n, names}) => {
+  // 인원 줄에서 n 버튼이 '선택된 모양'인지 (다른 숫자 버튼과 class/aria/style이 다른지) 봅니다.
+  // 2026-12-10: 좌석창이 0명으로 열렸을 때 인원 버튼이 눌린 상태였는지 기록·판단용
+  const numBtns = el => [...el.querySelectorAll('button')].filter(b => /^\\d+$/.test(b.textContent.trim()));
+  const leaves = [...document.querySelectorAll('body *')]
+    .filter(e => e.children.length === 0 || e.matches('[class*="label"]'));
+  for (const name of names) {
+    for (const label of leaves.filter(e => e.textContent.replace(/\\s|\\?/g, '') === name)) {
+      let row = label.parentElement;
+      for (let i = 0; i < 5 && row; i++, row = row.parentElement) {
+        const btns = numBtns(row);
+        if (btns.length < 2 || btns.length > 12) continue;
+        const b = btns.find(x => x.textContent.trim() === String(n));
+        if (!b) return {sel: null};
+        const sig = x => [x.className, x.getAttribute('style') || '',
+                          ['aria-pressed', 'aria-selected', 'aria-checked', 'aria-current'].map(a => x.getAttribute(a)).join()].join('|');
+        const cnt = {};
+        btns.forEach(x => { const s = sig(x); cnt[s] = (cnt[s] || 0) + 1; });
+        const common = Object.keys(cnt).sort((a, c) => cnt[c] - cnt[a])[0];
+        const aria = ['aria-pressed', 'aria-selected', 'aria-checked'].some(a => b.getAttribute(a) === 'true');
+        return {sel: aria || sig(b) !== common, cls: String(b.className).slice(0, 80),
+                other: String((btns.find(x => x !== b) || {}).className || '').slice(0, 80)};
+      }
+    }
+  }
+  return {sel: null};
+}
+"""
+
+
+class _Tee:
+    """화면 출력을 그대로 logs 폴더의 실행 기록 파일에도 남깁니다.
+    한 줄을 계속 덮어쓰는 상태 표시(\\r 줄)는 30초에 한 번만 기록해요."""
+
+    def __init__(self, stream, f):
+        self.stream, self.f, self.last_status = stream, f, 0.0
+
+    def write(self, s):
+        try:
+            self.stream.write(s)
+        except Exception:
+            pass
+        try:
+            if s.startswith("\r"):
+                if time.time() - self.last_status < 30:
+                    return len(s)
+                self.last_status = time.time()
+                s = "\n[상태] " + s.lstrip("\r").rstrip() + "\n"
+            self.f.write(s)
+            self.f.flush()
+        except Exception:
+            pass
+        return len(s)
+
+    def flush(self):
+        for x in (self.stream, self.f):
+            try:
+                x.flush()
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+LOG_PATH = None
+
+
+def start_log():
+    """logs/cgv_log_날짜_시각.txt 에 실행 기록을 저장합니다 (오래된 기록은 30개만 남김)."""
+    global LOG_PATH
+    import os
+    try:
+        os.makedirs("logs", exist_ok=True)
+        old = sorted(x for x in os.listdir("logs") if x.startswith("cgv_log_"))
+        for x in old[:-29]:
+            os.remove(os.path.join("logs", x))
+        LOG_PATH = os.path.join("logs", f"cgv_log_{datetime.datetime.now():%Y%m%d_%H%M%S}.txt")
+        f = open(LOG_PATH, "a", encoding="utf-8")
+        sys.stdout = _Tee(sys.stdout, f)
+        sys.stderr = _Tee(sys.stderr, f)
+        print(f"[{now()}] 실행 기록 저장: {os.path.abspath(LOG_PATH)}")
+    except Exception as e:
+        print(f"실행 기록 파일을 못 만들었어요: {e}")
+
+
+def log_detail(text):
+    """화면에는 안 보이고 실행 기록 파일에만 남기는 자세한 내용 (오류 원인 분석용)."""
+    try:
+        if isinstance(sys.stdout, _Tee):
+            sys.stdout.f.write(text if text.endswith("\n") else text + "\n")
+            sys.stdout.f.flush()
+    except Exception:
+        pass
+
+
+def popup(msg, title="CGV 자동예매"):
+    """콘솔 창이 없으니 알림창으로 보여주고 [확인]을 누를 때까지 기다립니다."""
+    print(f"\n[{now()}] [알림창] {msg}")
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        r = tk.Tk()
+        r.withdraw()
+        r.attributes("-topmost", True)
+        messagebox.showinfo(title, msg, parent=r)
+        r.destroy()
+    except Exception:
+        try:
+            input()
+        except Exception:
+            time.sleep(30)
+
+
+BROWSER_CLOSED = {"v": False}
+
+
+def browser_gone(e=None):
+    return BROWSER_CLOSED["v"] or (e is not None and "has been closed" in str(e))
+
+
+def now():
+    return datetime.datetime.now().strftime("%H:%M:%S")
+
+
+def beep(times=3):
+    return      # 2026-12-01: 소리 알림은 전부 끔 (텔레그램 알림은 그대로)
+    if not BEEP_ON:
+        return
+    try:
+        import winsound
+        for _ in range(times):
+            winsound.Beep(1200, 350)
+            time.sleep(0.1)
+    except Exception:
+        for _ in range(times):
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+            time.sleep(0.3)
+
+
+def note(text):
+    """안내성 알림: 텔레그램으로 보내지 않고 실행기록에만 남긴다.
+    텔레그램은 빈자리 발견(+그 자리 결제용 QR·결제 직전 안내)과 예매·새 회차 오픈 때만 (사용자 요청, 2026-12-01).
+    놓쳤어요·예매 시도 실패도 텔레그램으로 보냄 (사용자 요청, 2026-12-09)."""
+    print(f"\n[{now()}] (텔레그램 대신 기록) {text}")
+    return False
+
+
+def telegram(text):
+    """텔레그램·디스코드로 메시지를 보냅니다 (뒤에서). 실패하면 몇 번 다시 보내고, 그래도 안 되면 기록만 남겨요."""
+    import tg_send
+    if not tg_send.any_on():
+        return False
+    text = f"[CGV] {text}"          # 어느 감시에서 온 알림인지 맨 앞에 표시
+
+    def run():      # 다시 보내는 동안 감시·예매가 멈추지 않게 뒤에서 보낸다
+        ok, err = tg_send.notify(text)
+        print(f"\n[{now()}] " + ((f"알림을 보냈어요. ({err})" if err else "알림을 보냈어요.") if ok
+                                  else f"알림 전송 실패: {err}"))
+    import threading
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def telegram_photo(png_bytes, caption=""):
+    """텔레그램·디스코드로 사진을 보냅니다 (QR코드). 실패해도 프로그램은 멈추지 않아요."""
+    import tg_send
+    if not tg_send.any_on():
+        return False
+    caption = f"[CGV] {caption}".strip()
+    ok, err = tg_send.notify(caption, png=png_bytes, timeout=20,
+                             tries=2)      # QR은 결제 중에 기다리고 있으므로 한 번만 다시 보낸다
+    print(f"\n[{now()}] " + ((f"알림 사진을 보냈어요. ({err})" if err else "알림 사진을 보냈어요.") if ok
+                              else f"알림 사진 전송 실패: {err}"))
+    return ok
+
+
+def seat_name(s):
+    return f"{s['row']}{s['no']}"
+
+
+def time_tier(hhmm):
+    """회차 시작 시각의 순위 (0 = 13~15시, 1 = 15시 이후). 예매 대상이 아니면 None."""
+    for i, (lo, hi) in enumerate(TIME_TIERS):
+        if lo <= hhmm[:4] <= hi:
+            return i
+    return None
+
+
+def night_skipped(hhmm):
+    """새벽 회차 빼기 구간에 시작하는 회차면 True. '2530'(=다음날 01:30) 같은 표기도 처리, 23:00~06:00처럼 자정을 넘는 구간도 됨."""
+    if not NIGHT_SKIP:
+        return False
+    h = int(hhmm[:2])
+    t = f"{h - 24:02d}{hhmm[2:4]}" if h >= 24 else hhmm[:4]
+    lo, hi = NIGHT_SKIP
+    return lo <= t < hi if lo < hi else (t >= lo or t < hi)
+
+
+NO_CANCEL_MIN = 30   # 시작 30분 전부터는 예매 취소가 안 돼서 예매하지 않는다 (2026-12-08 사용자 요청)
+
+
+def too_soon(d, hhmm):
+    """d(YYYYMMDD) hhmm 회차가 지금부터 NO_CANCEL_MIN분 안에 시작하면 True. (24시 넘는 '2510' 같은 시각도 처리)"""
+    try:
+        start = (datetime.datetime.strptime(d, "%Y%m%d")
+                 + datetime.timedelta(hours=int(hhmm[:2]), minutes=int(hhmm[2:4])))
+    except (ValueError, TypeError):
+        return False
+    return start - datetime.datetime.now() < datetime.timedelta(minutes=NO_CANCEL_MIN)
+
+
+def is_wheel(s):
+    return bool(s.get("wheel"))
+
+
+CENTER_INFO = {}     # 행 -> (중앙 블럭 첫 번호, 끝 번호)  (처음 좌석 데이터를 받을 때 계산)
+CENTER_WARNED = set()
+
+
+def center_block_of_row(row_seats):
+    """한 행의 전체 좌석(팔린 자리 포함)에서 통로로 나뉜 블럭들을 만들고,
+    정중앙 좌석(CENTER_SEATS 가운데 번호)이 들어 있는 블럭의 (첫 번호, 끝 번호)를 돌려줍니다."""
+    if CENTER_BLOCK:
+        return CENTER_BLOCK
+    mid = CENTER_SEATS[len(CENTER_SEATS) // 2]
+    seats = sorted(row_seats, key=lambda s: s["no"])
+    blocks, cur = [], []
+    for s in seats:
+        if cur:
+            prev = cur[-1]
+            if prev.get("rp") == "Y" or s.get("lp") == "Y" or s["no"] != prev["no"] + 1:
+                blocks.append(cur)
+                cur = []
+        cur.append(s)
+    if cur:
+        blocks.append(cur)
+    if not blocks:
+        return None
+    if len(blocks) == 1:
+        # 통로 정보가 없어 행 전체가 한 블럭으로 보이면 위험하니 정중앙 좌석만 허용
+        return (min(CENTER_SEATS), max(CENTER_SEATS))
+    row_mid = (seats[0]["no"] + seats[-1]["no"]) / 2      # 행 전체의 가운데에 가장 가까운 블럭 = 중앙 블럭
+    b = min(blocks, key=lambda b: abs((b[0]["no"] + b[-1]["no"]) / 2 - row_mid))
+    return (b[0]["no"], b[-1]["no"])
+
+
+def update_center_info(seats):
+    """좌석 데이터로 행별 중앙 블럭을 계산합니다. 처음 계산될 때 화면과 텔레그램으로 알려줘요."""
+    by_row = {}
+    for s in seats:
+        by_row.setdefault(s["row"], []).append(s)
+    changed = []
+    for row in ROW_PRIORITY:
+        if row not in by_row:
+            continue
+        blk = center_block_of_row(by_row[row])
+        if CENTER_INFO.get(row) != blk:
+            CENTER_INFO[row] = blk
+            changed.append(f"{row}열 {blk[0]}~{blk[1]}번" if blk else f"{row}열 없음")
+    if changed and "shown" not in CENTER_WARNED:
+        CENTER_WARNED.add("shown")
+        msg = ("허용 좌석 범위(직접 지정): " if CENTER_BLOCK else "중앙 블럭(자동 계산): ") + ", ".join(changed)
+        print(f"\n[{now()}] {msg}")
+        # 텔레그램으로는 보내지 않고 실행기록에만 남긴다 (위 print). 사용자 선택, 2026-12-01.
+
+
+def seat_score(group):
+    """2연석 하나의 점수 (작을수록 좋음)."""
+    row = group[0]["row"]
+    row_rank = ROW_PRIORITY.index(row)
+    nos = {s["no"] for s in group}
+    center_rank = 0 if (nos <= set(CENTER_SEATS) or set(CENTER_SEATS) <= nos) else 1
+    mid = sum(CENTER_SEATS) / len(CENTER_SEATS)
+    dist = abs(sum(s["no"] for s in group) / len(group) - mid)
+    if CENTER_FIRST:
+        return (center_rank, row_rank, dist)
+    return (row_rank, center_rank, dist)
+
+
+def pick_seats(seats, n=SEATS_N, prime_only=False):
+    """판매 가능한 좌석 중 조건에 맞는 n연석 중 가장 좋은 것을 고릅니다. 없으면 None.
+    조건: ROW_PRIORITY 열 / 중앙 블럭 안 / 나란히 붙은 n석 / 장애인석 제외. (떨어진 자리는 절대 안 고름)
+    seats 는 판매 가능한 좌석만 넘겨도 돼요 (중앙 블럭은 처음 받은 전체 좌석 데이터로 계산해 둔 것 사용)."""
+    if seats and not CENTER_INFO:
+        update_center_info(seats)
+    ok = [s for s in seats
+          if s["stus"] == "00" and s["sale"] == "Y" and not is_wheel(s) and s["loc"] not in EXCLUDE_LOCS]
+    by_row = {}
+    for s in ok:
+        if s["row"] not in ROW_PRIORITY or not CENTER_INFO.get(s["row"]):
+            continue
+        lo, hi = CENTER_INFO[s["row"]]
+        if lo <= s["no"] <= hi:
+            by_row.setdefault(s["row"], {})[s["no"]] = s
+    groups = []
+    for row, seats_in_row in by_row.items():
+        for start in seats_in_row:
+            nums = list(range(start, start + n))
+            if not all(x in seats_in_row for x in nums):
+                continue
+            g = [seats_in_row[x] for x in nums]
+            if any(g[i].get("rp") == "Y" or g[i + 1].get("lp") == "Y" for i in range(n - 1)):
+                continue
+            groups.append(g)
+    return (min(groups, key=seat_score) if groups else None), ok
+
+
+# ----------------------------- 로그인 -----------------------------
+def safe_goto(page, url, timeout=30000):
+    """사이트가 다른 주소로 바로 보내버려도(리다이렉트) 오류로 죽지 않게 이동합니다."""
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    except Exception as e:
+        if "interrupted by another navigation" not in str(e):
+            raise
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=timeout)
+    except Exception:
+        pass
+
+
+class LoggedOut(Exception):
+    pass
+
+
+class DateNotOpen(Exception):
+    """날짜 버튼이 아직 없거나 눌러지지 않음 (상영표 미오픈)"""
+    pass
+
+
+class SeatTaken(Exception):
+    """다른 사람이 먼저 잡은 자리 (CGV '이미 다른 고객이 예매 중' 안내)"""
+    pass
+
+
+def has_login_cookie(page):
+    """CGV 로그인 쿠키(accessToken)가 있는지 바로 확인합니다."""
+    try:
+        return any(c.get("name") == "accessToken" and c.get("value")
+                   for c in page.context.cookies("https://cgv.co.kr"))
+    except Exception:
+        return True          # 확인이 안 되면 화면으로 확인
+
+
+LOGIN_STATE_JS = """
+() => {
+  const vis = e => !!(e && (e.offsetParent || e.getClientRects().length));
+  const cap = document.getElementById('loginInput3');
+  const msgs = [...document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="alert"], [class*="error"], [class*="Error"]')]
+    .filter(vis).map(e => e.innerText.replace(/\\s+/g, ' ').trim()).filter(t => t && t.length < 200);
+  return {onLogin: /\\/mem\\/login/.test(location.pathname), captcha: vis(cap), captchaFilled: !!(cap && cap.value),
+          msgs: [...new Set(msgs)].slice(0, 3)};
+}
+"""
+
+
+def auto_login(page, wait_min=15):
+    """로그인 화면에 아이디·비밀번호를 자동으로 채웁니다.
+    보안문자(자동입력 방지문자)가 있으면 사람이 크롬 창에서 직접 입력하고 [로그인]을 눌러야 해요.
+    로그인이 끝나면(로그인 쿠키 + 로그인 화면을 벗어남) 자동으로 감지해서 True."""
+    safe_goto(page, BASE + "/mem/login")
+    try:
+        page.wait_for_selector("#loginInput1", timeout=15000)
+    except Exception:
+        return has_login_cookie(page)
+    page.fill("#loginInput1", LOGIN["id"])
+    page.fill("#loginInput2", LOGIN["pw"])
+    st = page.evaluate(LOGIN_STATE_JS)
+    if st["captcha"]:
+        page.focus("#loginInput3")
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        beep(2)
+        print(f"\n[{now()}] 🔐 아이디·비밀번호를 채웠어요. 크롬 창에서 보안문자(자동입력 방지문자)만 입력하고 "
+              f"[로그인]을 누르세요. (로그인되면 자동으로 감시를 시작해요)")
+        note("🔐 CGV 로그인이 필요해요. 컴퓨터 크롬 창에서 보안문자만 입력하고 [로그인]을 눌러주세요.")
+    else:
+        page.locator("button[type=submit]", has_text="로그인").first.click(timeout=5000)
+    end = time.time() + wait_min * 60
+    last_msgs = None
+    while time.time() < end:
+        page.wait_for_timeout(1000)
+        try:
+            st = page.evaluate(LOGIN_STATE_JS)
+        except Exception:
+            continue                       # 페이지가 넘어가는 중
+        if not st["onLogin"] and has_login_cookie(page):
+            print(f"[{now()}] ✅ 로그인 완료")
+            return True
+        if st["msgs"] and st["msgs"] != last_msgs:
+            last_msgs = st["msgs"]
+            print(f"\n[{now()}] 로그인 화면 안내: {' / '.join(st['msgs'])}")
+        try:
+            if st["onLogin"] and not page.input_value("#loginInput1", timeout=1000):
+                page.fill("#loginInput1", LOGIN["id"])
+            if st["onLogin"] and not page.input_value("#loginInput2", timeout=1000):
+                page.fill("#loginInput2", LOGIN["pw"])   # 보안문자가 틀려서 칸이 비워졌으면 다시 채움
+        except Exception:
+            pass
+    return False
+
+
+def ensure_login(page):
+    """로그인돼 있으면 바로 극장별 예매 화면으로, 아니면 바로 로그인 화면을 띄웁니다."""
+    if has_login_cookie(page) and open_cinema_page(page):
+        print(f"[{now()}] 로그인 상태 확인됨")
+        return
+    if LOGIN["id"] and LOGIN["pw"]:
+        while True:
+            if auto_login(page) and open_cinema_page(page):
+                print(f"[{now()}] 로그인 상태 확인됨")
+                return
+            print(f"[{now()}] 로그인이 확인되지 않았어요. 다시 시도해요.")
+    safe_goto(page, BASE + "/mem/login")
+    while True:
+        popup("크롬 창에서 CGV에 로그인하세요.\n로그인이 끝나면 다른 곳은 누르지 말고 [확인]을 눌러주세요.")
+        if open_cinema_page(page):
+            print(f"[{now()}] 로그인 상태 확인됨")
+            return
+        print(f"[{now()}] 아직 로그인이 확인되지 않았어요. 다시 로그인해 주세요.")
+        safe_goto(page, BASE + "/mem/login")
+
+
+# ------------------------- 극장별 예매 화면 -------------------------
+def is_sched_response(resp, site_no, d):
+    u = resp.url
+    return ("searchMovScnInfo" in u and f"siteNo={site_no}" in u
+            and f"scnYmd={d}" in u and "scnsNo=" not in u)
+
+
+def open_cinema_page(page):
+    """극장별 예매 화면을 열고, 감시할 극장 탭이 다 있는지 확인한 뒤 첫 극장·날짜를 띄워 둡니다.
+    로그인 상태면 True (화면이 보내는 상영표 요청에 회원번호가 붙는지로 판단)."""
+    safe_goto(page, CINEMA_URL)
+    page.wait_for_selector('button[class*="dayScroll_scrollItem"]', timeout=20000)
+    CUR["site"] = CUR["date"] = None
+    # 극장 탭(자주가는 CGV)은 로그인돼 있어야 떠요. 탭이 하나도 없으면 로그인이 필요한 상태예요.
+    deadline = time.time() + 6            # 극장 탭은 조금 늦게 뜰 때가 있어요
+    n_tabs = 0
+    while time.time() < deadline:
+        n_tabs = page.evaluate("() => document.querySelectorAll('button[class*=\"roundtab_tabTitle\"]').length")
+        if n_tabs:
+            break
+        page.wait_for_timeout(300)
+    if not n_tabs:
+        return False
+    for th in THEATERS:
+        state = page.evaluate(THEATER_STATE_JS, th["name"])
+        if state == "missing":
+            popup(f"크롬 화면의 극장 탭에 '{th['name']}'이(가) 없어요.\n"
+                  f"+ 버튼(자주가는 CGV)으로 이 극장을 추가한 다음 [확인]을 눌러주세요.")
+    for th, d, _ in ROTATION:
+        try:
+            _, logged_in = refresh(page, th, d, check_login=False)
+            return logged_in
+        except DateNotOpen:
+            continue
+    # 감시할 날짜가 아직 하나도 안 열렸어요. 극장 탭이 떠 있으니 로그인 쿠키로 판단
+    return has_login_cookie(page)
+
+
+def resolve_site_nos(page):
+    """site_no 가 비어 있는 극장은 탭을 눌러 화면이 보내는 상영표 요청에서 극장 번호를 알아냅니다."""
+    for th in THEATERS:
+        if th.get("site_no"):
+            continue
+        with page.expect_response(lambda r: "searchMovScnInfo" in r.url and "siteNo=" in r.url,
+                                  timeout=10000) as info:
+            if not page.evaluate(CLICK_THEATER_JS, th["name"]):
+                raise RuntimeError(f"극장 탭 '{th['name']}'을 찾지 못했어요.")
+        m = re.search(r"siteNo=(\d+)", info.value.url)
+        if not m:
+            raise RuntimeError(f"'{th['name']}' 극장 번호를 알아내지 못했어요.")
+        th["site_no"] = m.group(1)
+        print(f"[{now()}] {th['name']} 극장 번호 확인: {th['site_no']}")
+    CUR["site"] = CUR["date"] = None
+
+
+def refresh(page, th, d, timeout_ms=6000, check_login=True):
+    """상영표를 새로 받아옵니다. 화면이 받은 응답 그대로 반환. 반환: (상영 목록, 로그인 여부)
+    - 다른 극장으로 바꿀 때: 극장 탭만 누릅니다 (날짜는 그대로 24일 고정).
+    - 처음 시작할 때(또는 날짜가 다를 때)만 날짜 버튼을 한 번 누릅니다."""
+    site_no = th["site_no"]
+    match = lambda r: is_sched_response(r, site_no, d)
+    any_date = lambda r: ("searchMovScnInfo" in r.url and f"siteNo={site_no}" in r.url
+                          and "scnsNo=" not in r.url)
+    resp = None
+    if CUR["site"] != site_no:
+        # 극장 탭이 이미 선택돼 있으면 눌러도 상영표를 새로 받지 않아요 -> 짧게 기다리고 넘어감
+        try:
+            with page.expect_response(any_date, timeout=3000) as info:
+                if not page.evaluate(CLICK_THEATER_JS, th["name"]):
+                    raise RuntimeError(f"극장 탭 '{th['name']}'을 찾지 못했어요.")
+            first = info.value
+            m = re.search(r"scnYmd=(\d{8})", first.url)
+            CUR["date"] = m.group(1) if m else "?"
+            if CUR["date"] == d:
+                resp = first
+        except PwTimeout:
+            CUR["date"] = "?"                  # 이미 선택된 탭이었어요. 지금 떠 있는 날짜는 모름
+        CUR["site"] = site_no
+    if resp is None:
+        if CUR["date"] in (d, "?"):
+            # 이미 선택된 날짜 버튼은 다시 눌러도 새로고침이 안 돼요 -> 다른 날짜를 먼저 한 번 누름
+            try:
+                with page.expect_response(any_date, timeout=3000):
+                    if not page.evaluate(CLICK_OTHER_DATE_JS, d[6:]):
+                        raise PwTimeout("다른 날짜 버튼 없음")
+            except PwTimeout:
+                pass
+        with page.expect_response(match, timeout=timeout_ms) as info:
+            if not page.evaluate(CLICK_DATE_JS, d[6:]):
+                raise DateNotOpen(d)       # 아직 그 날짜 상영표가 안 열렸어요
+        resp = info.value
+        CUR["date"] = d
+    logged_in = re.search(r"[?&]custNo=\d+", resp.url) is not None
+    if check_login and not logged_in:
+        raise LoggedOut()
+    try:
+        j = resp.json()
+    except ValueError:
+        # 2026-12-08 0.5초 간격에서 2시간 넘게 'Expecting value'만 남았다 → 사이트가 대신 무엇을 보냈는지 남긴다
+        try:
+            body = re.sub(r"\s+", " ", resp.text())[:160]
+        except Exception as e:
+            body = f"(본문 못 읽음: {e.__class__.__name__})"
+        raise RuntimeError(f"상영표 대신 다른 응답이 왔어요 (HTTP {resp.status}): {body!r}") from None
+    return (j.get("data") or []), logged_in
+
+
+def ensure_view(page, th, d):
+    """예매하려는 극장·날짜가 화면에 떠 있게 합니다."""
+    if CUR["site"] == th["site_no"] and CUR["date"] == d:
+        return
+    refresh(page, th, d)
+
+
+def dump_debug(page, tag):
+    """실패한 화면을 파일로 저장합니다 (원인 분석용)."""
+    stamp = datetime.datetime.now().strftime("%H%M%S")
+    try:
+        page.screenshot(path=f"debug_{tag}_{stamp}.png", full_page=True)
+    except Exception:
+        pass
+    try:
+        with open(f"debug_{tag}_{stamp}.html", "w", encoding="utf-8") as f:
+            f.write(page.content())
+        print(f"\n[{now()}] 화면 저장: debug_{tag}_{stamp}.png / .html (이 파일들을 보내주세요)")
+    except Exception:
+        pass
+
+
+CLICK_TEXT_BUTTON_JS = """
+({text, exact}) => {
+  // 화면에 보이는 버튼 중 글자가 맞는 것을 누릅니다 (가려져 있어도 JS로 눌러서 확실하게)
+  const vis = b => !!(b.offsetParent) && !b.disabled;
+  const btns = [...document.querySelectorAll('button')].filter(b => {
+    const t = b.textContent.trim();
+    return exact ? t === text : t.includes(text);
+  });
+  const b = btns.filter(vis).pop();
+  if (!b) return {ok: false, total: btns.length};
+  b.click();
+  return {ok: true, text: b.textContent.trim()};
+}
+"""
+
+SEAT_MAP_INFO_JS = """
+() => {
+  // 좌석 배치도에서 장애인석(Preferential) 좌석 번호 목록
+  const pref = [...document.querySelectorAll('button[data-seatlocno]')]
+    .filter(b => /Preferential/i.test(String(b.className)));
+  return {
+    count: [...document.querySelectorAll('button[data-seatlocno]')]
+      .filter(x => !x.closest('[class*="miniMap"], [class*="mini-map"]')).length,
+    // 배치도 아래 '일반 N' (좌석창이 인식한 인원 수)
+    people: [...document.querySelectorAll('[class*="leftContent"] b')]
+      .filter(x => x.offsetParent).map(x => +x.textContent.trim()).reduce((a, b) => a + b, 0),
+    // 지금 실제로 누를 수 있는 좌석 (팔린 좌석, 한 칸 띄우기 금지로 막힌 좌석, 장애인석 제외)
+    enabled: [...new Set([...document.querySelectorAll('button[data-seatlocno]')]
+      .filter(x => !x.closest('[class*="miniMap"], [class*="mini-map"]'))
+      .filter(x => !x.disabled && !/Preferential/i.test(String(x.className)))
+      .map(x => x.getAttribute('data-seatlocno')))],
+    pref: [...new Set(pref.map(b => b.getAttribute('data-seatlocno')))],
+    prefNames: [...new Set(pref.map(b => b.textContent.trim()))],
+  };
+}
+"""
+
+CLICK_SEAT_JS = """
+(loc) => {
+  // 같은 좌석 버튼이 미니맵(작은 그림)과 실제 배치도에 두 번 있어요. 실제 배치도 쪽만 누릅니다.
+  const all = [...document.querySelectorAll(`button[data-seatlocno="${loc}"]`)]
+    .filter(x => !x.closest('[class*="miniMap"], [class*="mini-map"]'));
+  const b = all.find(x => !x.disabled);
+  if (!b) return {ok: false, why: all.length ? '이미 팔린 좌석' : '좌석 버튼 없음'};
+  if (/Preferential|장애|휠체어|wheel|handi/i.test(String(b.className) + ' ' + (b.title || ''))) {
+    return {ok: false, why: '장애인석', name: b.textContent.trim()};
+  }
+  b.click();
+  return {ok: true, name: b.textContent.trim()};
+}
+"""
+
+ACTIVE_SEATS_JS = """
+() => {
+  // 지금 선택돼 있는(초록/활성) 좌석들 - 실제 배치도 기준
+  const seen = new Set(), out = [];
+  for (const x of document.querySelectorAll('button[data-seatlocno]')) {
+    if (x.closest('[class*="miniMap"], [class*="mini-map"]')) continue;
+    if (!/active/i.test(String(x.className))) continue;
+    const loc = x.getAttribute('data-seatlocno');
+    if (seen.has(loc)) continue;
+    seen.add(loc);
+    out.push({loc, name: x.textContent.trim(), pref: /Preferential/i.test(String(x.className)),
+              prime: /seatPrime/i.test(String(x.className))});
+  }
+  return out;
+}
+"""
+
+AFTER_SELECT_DONE_JS = """
+() => {
+  // 선택완료를 누른 뒤 상태: 'taken'(이미 다른 고객이 예매 중), 'ok'(결제하기 버튼 활성), 'wait'
+  const vis = e => !!(e.offsetParent || e.getClientRects().length);
+  const msg = [...document.querySelectorAll('body *')]
+    .some(e => e.children.length === 0 && vis(e) && /이미 다른 고객이 예매|이미 선택된 좌석|이미 판매된 좌석|다른 좌석을 선택/.test(e.textContent));
+  if (msg) return 'taken';
+  const pay = [...document.querySelectorAll('button')]
+    .some(b => /원\\s*결제하기/.test(b.textContent) && vis(b) && !b.disabled && !/^0원/.test(b.textContent.trim()));
+  return pay ? 'ok' : 'wait';
+}
+"""
+
+CLOSE_TAKEN_POPUP_JS = """
+() => {
+  const vis = e => !!(e.offsetParent || e.getClientRects().length);
+  const msgEl = [...document.querySelectorAll('body *')]
+    .find(e => e.children.length === 0 && vis(e) && /이미 다른 고객이 예매|이미 선택된 좌석|이미 판매된 좌석|다른 좌석을 선택/.test(e.textContent));
+  let box = msgEl;
+  for (let i = 0; i < 6 && box; i++) {
+    const b = [...box.querySelectorAll('button')].find(x => x.textContent.trim() === '확인' && vis(x));
+    if (b) { b.click(); return true; }
+    box = box.parentElement;
+  }
+  const any = [...document.querySelectorAll('button')].filter(x => x.textContent.trim() === '확인' && vis(x)).pop();
+  if (any) { any.click(); return true; }
+  return false;
+}
+"""
+
+CLOSE_SEAT_MAP_JS = """
+() => {
+  const x = [...document.querySelectorAll('button')]
+    .find(b => b.textContent.trim() === '닫기' && b.offsetParent && b.closest('.modal-title'));
+  if (!x) return false;
+  x.click();
+  return true;
+}
+"""
+
+SEAT_MAP_OPEN_JS = """
+() => {
+  // 좌석창이 아직 떠 있는지 (닫기를 누른 뒤 닫혔는지 확인용): 보이는 좌석 버튼이나 보이는 [닫기]가 있으면 열림
+  const seats = [...document.querySelectorAll('button[data-seatlocno]')]
+    .filter(x => !x.closest('[class*="miniMap"], [class*="mini-map"]'));
+  if (!seats.length) return false;
+  if (seats.some(x => x.offsetParent)) return true;
+  return [...document.querySelectorAll('.modal-title button')].some(b => b.textContent.trim() === '닫기' && b.offsetParent);
+}
+"""
+
+SELECT_TOSS_JS = """
+() => {
+  const b = [...document.querySelectorAll('button')].find(x => x.querySelector('img[alt="toss" i]'));
+  if (!b) return {ok: false, why: 'toss 버튼 없음'};
+  const li = b.closest('li');
+  if (!(li && /active/i.test(String(li.className)))) b.click();
+  return {ok: true};
+}
+"""
+
+TOSS_ACTIVE_JS = """
+() => {
+  const b = [...document.querySelectorAll('button')].find(x => x.querySelector('img[alt="toss" i]'));
+  const li = b && b.closest('li');
+  return !!(li && /active/i.test(String(li.className)));
+}
+"""
+
+AGREE_ALL_JS = """
+() => {
+  const all = document.getElementById('chkAll');
+  if (!all) return {ok: false, why: '전체 약관 동의 체크박스 없음'};
+  if (!all.checked) {
+    const lbl = document.querySelector('label[for="chkAll"]');
+    (lbl || all).click();
+  }
+  return {ok: true, checked: all.checked};
+}
+"""
+
+CONFIRM_SHEET_JS = """
+() => /결제 전 확인해 주세요/.test(document.body.innerText)
+"""
+
+EXCLUDE_LOCS = set()     # 실제 배치도에서 장애인석으로 확인된 좌석 (자동으로 채워짐)
+
+
+PAGE_STATE_JS = """
+() => {
+  // 지금 화면 상태 요약: 떠 있는 팝업/대기열(NetFunnel) 글자, 결제하기 버튼 수
+  const vis = e => !!(e.offsetParent || e.getClientRects().length);
+  const big = e => { const r = e.getBoundingClientRect(); return r.width > 50 && r.height > 30; };
+  const nf = [...document.querySelectorAll('[id^="NetFunnel"], [class*="NetFunnel"]')].filter(e => vis(e) && big(e));
+  const queueText = [...document.querySelectorAll('body *')]
+    .filter(e => e.children.length === 0 && vis(e) && /접속\\s*대기|대기\\s*인원|대기\\s*순|예상\\s*대기/.test(e.textContent));
+  const modals = [...document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="popup"], [class*="toast"], [class*="alert"]')]
+    .filter(vis).map(e => e.innerText.replace(/\\s+/g, ' ').trim()).filter(t => t && t.length < 300);
+  return {
+    url: location.href,
+    netfunnel: nf.length > 0 || queueText.length > 0,
+    modals: [...new Set(modals)].slice(0, 4),
+    payButtons: [...document.querySelectorAll('button')].filter(b => b.textContent.includes('결제하기')).length,
+  };
+}
+"""
+
+
+def page_state(page):
+    try:
+        return page.evaluate(PAGE_STATE_JS)
+    except Exception as e:
+        return {"url": getattr(page, "url", "?"), "error": str(e)[:100]}
+
+
+def wait_through_queue(page, max_sec=60):
+    """CGV 접속 대기(NetFunnel) 화면이 떠 있으면 사라질 때까지 기다립니다."""
+    end = time.time() + max_sec
+    shown = False
+    while time.time() < end:
+        st = page_state(page)
+        if not st.get("netfunnel"):
+            return
+        if not shown:
+            print(f"\n[{now()}] 접속 대기(대기열) 화면 → 기다리는 중...")
+            shown = True
+        page.wait_for_timeout(500)
+
+
+def click_text(page, text, exact=True, timeout=6):
+    deadline = time.time() + timeout
+    res = None
+    while time.time() < deadline:
+        res = page.evaluate(CLICK_TEXT_BUTTON_JS, {"text": text, "exact": exact})
+        if res.get("ok"):
+            return res
+        page.wait_for_timeout(40)
+    st = page_state(page)
+    raise RuntimeError(f"'{text}' 버튼을 찾지 못했어요 ({res}) / 화면: {st}")
+
+
+def check_seat_taken_modal(page):
+    """'이미 다른 고객이 예매 중' 안내창이 떠 있으면 SeatTaken 으로 처리합니다 (이 창이 결제하기 버튼을 가려요)."""
+    try:
+        if page.get_by_text("이미 다른 고객이 예매 중", exact=False).count():
+            raise SeatTaken("결제 전 안내창에서 '선택하신 좌석은 이미 다른 고객이 예매 중' 안내가 떴어요")
+    except SeatTaken:
+        raise
+    except Exception:
+        pass
+
+
+def pay_with_toss(page, reason, seat_line):
+    """결제 전 확인 안내창 -> 결제 페이지 -> toss -> 약관 동의 -> 결제하기 -> 토스 QR 텔레그램 전송."""
+    # 7) 안내창 [결제하기] -> 결제 페이지
+    #    안내창이 뜨자마자 누르면 CGV가 예매 선택을 초기화해버려요 (실제 확인).
+    #    안내창이 완전히 뜨고 뒤쪽 처리가 끝나도록 기다린 뒤, 실제 마우스 클릭으로 누릅니다.
+    page.wait_for_timeout(SHEET_SETTLE_MS)
+    try:
+        page.wait_for_load_state("networkidle", timeout=3000)
+    except Exception:
+        pass
+    check_seat_taken_modal(page)           # 다른 고객이 먼저 잡은 자리면 바로 놓치고 감시로
+    sheet_btn = page.get_by_role("button", name="결제하기", exact=True).last
+    try:
+        sheet_btn.click(timeout=5000)      # Playwright 클릭: 버튼이 멈춰 있고 보일 때까지 기다렸다가 누름
+    except Exception as e:
+        check_seat_taken_modal(page)       # 클릭이 안 된 이유가 '이미 예매 중' 안내창이면 다시 누르지 않음
+        print(f"\n[{now()}] 안내창 [결제하기] 클릭 실패 → 바로 한 번 더 눌러요: {str(e)[:80]}")
+        sheet_btn = page.get_by_role("button", name="결제하기", exact=True).last
+        sheet_btn.click(timeout=3000, force=True)   # 다시 찾아서 상태 확인 없이 바로 클릭
+    try:
+        page.wait_for_url("**/mpy/**", timeout=15000)
+    except Exception:
+        check_seat_taken_modal(page)
+        st = page_state(page)
+        dump_debug(page, "sheet_click")
+        raise RuntimeError(f"안내창 [결제하기] 후 결제 페이지로 안 넘어갔어요 → {st.get('url')} / 결제버튼: {st.get('payButtons')}")
+    try:
+        page.wait_for_selector('img[alt="toss" i]', timeout=15000)
+    except Exception:
+        st = page_state(page)
+        dump_debug(page, "payment_page")
+        raise RuntimeError(f"결제 페이지가 제대로 안 열렸어요 (예매 정보가 초기화됨) → {st.get('url')}")
+    page.wait_for_timeout(500)
+
+    # 8) 결제수단 toss
+    res = page.evaluate(SELECT_TOSS_JS)
+    if not res.get("ok"):
+        dump_debug(page, "payment")
+        raise RuntimeError(f"결제수단 toss 선택 실패: {res}")
+    deadline = time.time() + 4
+    while not page.evaluate(TOSS_ACTIVE_JS):
+        if time.time() > deadline:
+            dump_debug(page, "payment")
+            raise RuntimeError("toss가 선택되지 않았어요.")
+        page.wait_for_timeout(200)
+
+    # 9) 전체 약관 동의
+    res = page.evaluate(AGREE_ALL_JS)
+    page.wait_for_timeout(400)
+    if not page.evaluate("() => !!document.getElementById('chkAll')?.checked"):
+        dump_debug(page, "payment")
+        raise RuntimeError(f"전체 약관 동의 체크 실패: {res}")
+    print(f"[{now()}] 결제수단 toss / 전체 약관 동의 완료")
+
+    # 10) 'N원 결제하기' (토스 창이 막히지 않게 실제 마우스 클릭으로)
+    pay_btn = page.locator("button", has_text=re.compile(r"원\s*결제하기")).last
+    pay_btn.scroll_into_view_if_needed(timeout=5000)
+    before_pages = set(page.context.pages)
+    pay_btn.click(timeout=5000)
+
+    # 11) 토스 QR 화면 찾기 (같은 탭으로 넘어가거나 새 창으로 열림)
+    toss = None
+    deadline = time.time() + 25
+    while time.time() < deadline and toss is None:
+        for pg in [page] + [x for x in page.context.pages if x not in before_pages]:
+            try:
+                if "toss.im" in pg.url:
+                    toss = pg
+                    break
+            except Exception:
+                pass
+        page.wait_for_timeout(300)
+    if toss is None:
+        dump_debug(page, "toss")
+        raise RuntimeError("토스 결제창이 뜨지 않았어요.")
+    toss.bring_to_front()
+    qr = toss.locator('img[alt="QR코드"]').first
+    try:
+        qr.wait_for(state="visible", timeout=8000)
+    except Exception:
+        try:
+            toss.get_by_text("QR코드", exact=True).first.click(timeout=3000)
+        except Exception:
+            pass
+        qr.wait_for(state="visible", timeout=10000)
+    toss.wait_for_timeout(500)
+    png = qr.screenshot(timeout=5000)
+    with open(f"toss_qr_{datetime.datetime.now():%H%M%S}.png", "wb") as f:
+        f.write(png)
+    caption = (f"🎟 CGV 결제 QR ({reason})\n{seat_line}\n"
+               f"휴대폰 기본 카메라로 찍어서 토스에서 결제하세요! (좌석 점유 시간이 짧아요)")
+    sent = telegram_photo(png, caption)
+    print(f"[{now()}] ✅ 토스 QR 화면 도착 → 텔레그램 전송 {'완료' if sent else '실패'}")
+
+    # 결제를 기다립니다. QR이 새로 바뀌면 다시 보내고, 결제가 끝나거나 시간이 지나면 감시로 돌아가요.
+    last_src = qr.get_attribute("src") or ""
+    end = time.time() + QR_RESEND_MIN * 60
+    result = "timeout"
+    while time.time() < end:
+        toss.wait_for_timeout(2000)
+        try:
+            if "toss.im" not in toss.url:
+                toss.wait_for_timeout(4000)          # CGV 완료 화면이 뜰 시간
+                try:
+                    body = toss.inner_text("body", timeout=5000)
+                except Exception:
+                    body = ""
+                if re.search(r"예매\s*완료|결제\s*완료|예매가\s*완료|예매번호", body):
+                    result = "paid"
+                    print(f"[{now()}] 🎉 결제 완료 화면 확인 → {toss.url}")
+                else:
+                    result = "left"
+                    print(f"[{now()}] 토스 화면을 벗어났어요 → {toss.url}")
+                break
+            src = qr.get_attribute("src", timeout=2000) or ""
+            if src and src != last_src:
+                last_src = src
+                telegram_photo(qr.screenshot(timeout=5000), "🔄 QR이 새로 바뀌었어요. 이걸로 스캔하세요.")
+                print(f"[{now()}] QR 갱신 → 다시 전송")
+        except Exception:
+            result = "left"
+            break
+    # 토스가 새 창으로 열렸던 경우 그 창은 닫아요
+    if toss is not page:
+        try:
+            toss.close()
+        except Exception:
+            pass
+    return result
+
+
+# 예매 단계별 시간 (2026-12-09: 발견→좌석 선택에 3초쯤 걸려서 어디서 드는지 다음 예매 때 확인용)
+BOOK_T, BOOK_MARKS = [0.0], []
+FOUND_T = [None]        # 이번 자리를 발견한 시각 (발견 → 예매 진입까지 걸린 시간 기록용)
+
+
+def bmark(name):
+    BOOK_MARKS.append(f"{name} {time.time() - BOOK_T[0]:.2f}")
+
+
+def bmarks_line():
+    return "⏱ 단계별 시간(진입부터 초): " + ", ".join(BOOK_MARKS)
+
+
+class NetWatch:
+    """예매하는 동안 사이트 API 요청(fetch/xhr, 주소에 /api/)이 진행 중인지 지켜봅니다.
+    2026-12-10 08:16: 인원 버튼을 누르고 300ms 뒤 [선택]을 눌렀더니 좌석창이 인원 0명으로 열려
+    닫고 다시 여느라 3초를 잃고 자리를 놓쳤다. 이제 인원을 누른 뒤 사이트 요청이 끝날 때까지 보고 [선택]을 누른다."""
+
+    def __init__(self, page):
+        self.page, self.live, self.done = page, {}, []
+        try:
+            self.host = (re.match(r"https?://([^/:]+)", page.url) or [None, ""])[1]
+        except Exception:
+            self.host = ""
+        self.handlers = (("request", self._start), ("requestfinished", self._end), ("requestfailed", self._end))
+        for ev, fn in self.handlers:
+            try:
+                page.on(ev, fn)
+            except Exception:
+                pass
+
+    def _mine(self, url):
+        m = re.match(r"https?://([^/:]+)[^/]*(/[^?#]*)", url)
+        if not m or "/api/" not in m[2]:
+            return False
+        h = m[1]
+        return not self.host or h == self.host or h.endswith("." + self.host) or self.host.endswith("." + h)
+
+    def _start(self, r):
+        try:
+            if r.resource_type in ("fetch", "xhr") and self._mine(r.url):
+                self.live[r] = time.time()
+        except Exception:
+            pass
+
+    def _end(self, r):
+        t = self.live.pop(r, None)
+        if t is not None:
+            self.done.append((t, time.time(), r.url))
+
+    def busy(self, stale=1.2):
+        """지금 진행 중인 요청 (stale초 넘게 안 끝난 건 상관없는 오래 걸리는 요청으로 보고 뺌)"""
+        t = time.time()
+        return [r for r, t0 in self.live.items() if t - t0 < stale]
+
+    def since(self, t0, limit=4):
+        """t0 뒤에 끝난 요청: '경로 걸린ms' 목록 (기록용, t0 전에 시작한 건 '(앞)' 표시)"""
+        out = []
+        for t1, t2, u in self.done:
+            if t2 >= t0:
+                path = re.sub(r"^https?://[^/]+", "", u).split("?")[0]
+                path = re.sub(r"^/api/(v\d+/)?", "", path)
+                out.append(f"{path} {int((t2 - t1) * 1000)}ms" + ("(앞)" if t1 < t0 else ""))
+        return out[-limit:]
+
+    def close(self):
+        for ev, fn in self.handlers:
+            try:
+                self.page.remove_listener(ev, fn)
+            except Exception:
+                pass
+
+
+NET = [None]       # 예매 중에만 켜 두는 NetWatch
+
+
+def wait_settled(page, t0, min_ms=80, max_ms=1000):
+    """t0(인원 버튼 누른 때)부터 최소 min_ms, 그리고 사이트 API 요청이 하나도 진행 중이 아닐 때까지 기다립니다 (최대 max_ms).
+    돌려주는 값: (기다린 초, 요청이 다 끝나서 멈췄는지)"""
+    nw = NET[0]
+    while True:
+        el = time.time() - t0
+        busy = nw.busy() if nw else []
+        if el * 1000 >= min_ms and not busy:
+            return el, True
+        if el * 1000 >= max_ms:
+            return el, False
+        page.wait_for_timeout(20)
+
+
+def wait_active_more(page, before, ms=300):
+    """좌석을 누른 뒤 선택된 좌석 수가 before보다 늘 때까지 (보통 수십 ms). 안 늘면 ms 뒤에 그대로 돌려줌."""
+    end = time.time() + ms / 1000
+    while True:
+        active = page.evaluate(ACTIVE_SEATS_JS)
+        if len(active) > before or time.time() >= end:
+            return active
+        page.wait_for_timeout(25)
+
+
+def book(*a, **k):
+    BOOK_T[0] = time.time()
+    BOOK_MARKS.clear()
+    if FOUND_T[0]:
+        BOOK_MARKS.append(f"(발견→진입 {BOOK_T[0] - FOUND_T[0]:.2f})")
+        FOUND_T[0] = None
+    NET[0] = NetWatch(a[0] if a else k["page"])
+    try:
+        return _book(*a, **k)
+    except BaseException:
+        if BOOK_MARKS:
+            print(f"[{now()}] {bmarks_line()} (중간에 멈춤)")
+        raise
+    finally:
+        NET[0].close()
+        NET[0] = None
+
+
+def _book(page, th, show, seats, reason="취소표", all_seats=None, prime_only=False):
+    """극장별 예매 화면에서 바로 회차를 눌러 결제하기까지 진행합니다.
+    (확인한 실제 흐름: 회차 -> 일반 N -> 선택 -> 좌석 -> 선택완료 -> 'N원 결제하기'
+     -> '결제 전 확인해 주세요' 안내창. 이 시점에 좌석이 '진행' 상태로 잡힙니다.)"""
+    d = show["scnYmd"]
+    hhmm = f"{show['scnsrtTm'][:2]}:{show['scnsrtTm'][2:]}"
+    names = ", ".join(seat_name(s) for s in seats)
+    for s in seats:   # 안전장치: 장애인석이 섞여 있으면 진행 안 함
+        if is_wheel(s):
+            raise RuntimeError(f"장애인석 {seat_name(s)}이 포함돼 있어 진행하지 않아요.")
+    print(f"\n[{now()}] ▶ 예매 진입: {th['name']} {d[4:6]}/{d[6:]} {hhmm} {show.get('sbtdivNm', '')} / 좌석 {names}")
+
+    ensure_view(page, th, d)
+    bmark("화면준비")
+
+    # 1) 회차 클릭
+    hall = show.get("expoScnsNm") or show.get("scnsNm") or ""
+    args = {"movie": MOVIE_KEYWORD, "screen": SCREEN_KEYWORD, "hall": hall, "hhmm": hhmm, "click": False}
+    deadline = time.time() + 8
+    while True:
+        found = page.evaluate(FIND_TIME_JS, args)
+        if found == "ok":
+            break
+        if found == "soldout":       # 그 사이 매진돼서 회차 버튼이 눌러지지 않아요
+            raise SeatTaken(f"{hhmm} 회차가 그 사이 매진됐어요")
+        if time.time() > deadline:
+            raise RuntimeError(f"{hhmm} 회차 버튼을 찾지 못했어요.")
+        page.wait_for_timeout(40)
+    if page.evaluate(FIND_TIME_JS, {**args, "click": True}) == "soldout":
+        raise SeatTaken(f"{hhmm} 회차가 그 사이 매진됐어요")
+    try:
+        page.wait_for_url("**/selectVisitorCnt**", timeout=15000, wait_until="commit")   # 화면이 다 로드될 때까지 안 기다림
+    except Exception:
+        if page.evaluate(FIND_TIME_JS, {**args, "click": False}) == "soldout":
+            raise SeatTaken(f"{hhmm} 회차가 그 사이 매진됐어요")
+        raise
+    bmark("인원화면")
+
+    # 2) 일반 N명
+    res = None
+    deadline = time.time() + 8
+    count_args = {"n": len(seats), "names": PERSON_LABELS}
+    t_count = time.time()
+    while time.time() < deadline:
+        t_count = time.time()           # 누른 때 (이 evaluate 안에서 버튼을 누름)
+        res = page.evaluate(SELECT_COUNT_JS, count_args)
+        if res.get("ok"):
+            break
+        page.wait_for_timeout(25)       # 2026-12-09: 250 → 40, 12-10: 40 → 25 (확인 간격만 줄임)
+    if not res or not res.get("ok"):
+        dump_debug(page, "visitor")
+        raise RuntimeError(f"일반 인원 버튼을 찾지 못했어요: {res}")
+    bmark("인원선택")
+    # 인원 수가 사이트에 반영될 때까지: 예전엔 그냥 300ms 기다렸는데(12/10 08:16엔 모자라서 좌석창이 0명으로 열림),
+    # 이제 누른 뒤 사이트 요청(/api/)이 다 끝날 때까지 본다 (최소 0.08초, 최대 1초. 어떤 요청을 기다렸는지 ⏱ 줄에 남김)
+    _, quiet = wait_settled(page, t_count)
+    count_reqs = NET[0].since(t_count) if NET[0] else []
+    bmark(("인원반영" if quiet else "인원반영(시간끝)") + (f"[{', '.join(count_reqs)}]" if count_reqs else ""))
+
+    # 3) 좌석 배치도 열기. 좌석창이 인원을 0명으로 인식하면 바로 닫고 다시 연다
+    #    (2026-12-10: 예전엔 0명이면 2초 기다리고 닫은 뒤 1초 쉬고 다시 열어서 3초 넘게 잃었다 → 이제 0.5초 안팎)
+    info = None
+    reopen = 0
+    for attempt in range(4):
+        click_text(page, "선택")
+        deadline = time.time() + 8          # 배치도가 뜰 때까지
+        while time.time() < deadline:
+            info = page.evaluate(SEAT_MAP_INFO_JS)
+            if info["count"] > 0:
+                break
+            page.wait_for_timeout(25)
+        grace = time.time() + (0.3 if attempt == 0 else 0.6)    # 인원 숫자가 좌석보다 늦게 뜰 때를 위한 짧은 여유
+        while info and info["count"] > 0 and info["people"] != len(seats) and time.time() < grace:
+            page.wait_for_timeout(25)
+            info = page.evaluate(SEAT_MAP_INFO_JS)
+        if info and info["count"] > 0 and info["people"] == len(seats):
+            break
+        if attempt == 3:
+            break
+        reopen += 1
+        st = page.evaluate(COUNT_STATE_JS, count_args)
+        print(f"\n[{now()}] 좌석창 인원 {info and info['people']}명 → 바로 다시 열기 ({reopen}번째, "
+              f"인원 버튼 {'눌린 모양' if st.get('sel') else '안 눌린 모양' if st.get('sel') is False else '못 찾음'}"
+              f", 인원 뒤 요청: {', '.join(count_reqs) or '없음'})")
+        page.evaluate(CLOSE_SEAT_MAP_JS)
+        end = time.time() + 1.0             # 좌석창이 닫힐 때까지 (최대 1초)
+        while time.time() < end and page.evaluate(SEAT_MAP_OPEN_JS):
+            page.wait_for_timeout(25)
+        if attempt >= 1 and st.get("sel") is False:
+            # 두 번 열어도 0명이고 인원 버튼도 안 눌린 모양이면 인원을 다시 누른다 (첫 클릭이 안 먹은 경우)
+            r2 = page.evaluate(SELECT_COUNT_JS, count_args)
+            print(f"[{now()}] 인원 버튼 다시 누름: {r2}")
+        wait_settled(page, time.time(), min_ms=50, max_ms=800)
+    if not info or info["count"] == 0 or info["people"] != len(seats):
+        dump_debug(page, "seatmap")
+        raise RuntimeError(f"좌석 배치도가 제대로 열리지 않았어요 (인원 {info and info['people']}명).")
+    bmark(f"배치도(다시 열기 {reopen}번)" if reopen else "배치도")
+
+    # 고른 자리가 지금 화면에서 못 누르는 자리면(한 칸 띄우기 금지 등) 누를 수 있는 자리 중에서 다시 고르기
+    enabled = set(info["enabled"])
+    if any(s["loc"] not in enabled for s in seats) and all_seats:
+        usable = [x for x in all_seats if x["loc"] in enabled]
+        new_pick, _ = pick_seats(usable, len(seats), prime_only=prime_only)
+        if not new_pick:
+            gone = ", ".join(seat_name(x) for x in seats if x["loc"] not in enabled)
+            raise SeatTaken(f"배치도를 열었을 땐 {gone} 자리를 이미 다른 사람이 잡았고, 누를 수 있는 다른 연석이 없어요.")
+        print(f"[{now()}] 좌석 다시 고름: {', '.join(seat_name(x) for x in seats)} → "
+              f"{', '.join(seat_name(x) for x in new_pick)}")
+        seats = new_pick
+        names = ", ".join(seat_name(x) for x in seats)
+
+    # 장애인석 최종 확인 (배치도에 표시된 것 기준)
+    new_pref = set(info["pref"]) - EXCLUDE_LOCS
+    if new_pref:
+        EXCLUDE_LOCS.update(new_pref)
+    for s in seats:
+        if s["loc"] in EXCLUDE_LOCS:
+            raise RuntimeError(f"{seat_name(s)}은 배치도상 장애인석이라 선택하지 않았어요. 다른 자리로 다시 시도해요.")
+
+    # 4)~5) 좌석 클릭 -> 선택완료
+    #    CGV 배치도는 2명일 때 한 자리만 눌러도 옆자리까지 2석이 자동으로 선택되고,
+    #    이미 선택된 상태에서 또 누르면 선택이 풀려요. 그래서 '선택된 좌석 수'를 보면서 누릅니다.
+    #    선택완료 때 "이미 다른 고객이 예매 중인 좌석" 창이 뜨면 [확인]을 누르고
+    #    배치도에서 누를 수 있는 다른 프라임석으로 바로 다시 시도합니다 (최대 SEAT_PICK_TRIES번).
+    # 배치도가 막 열렸을 땐 클릭이 안 먹을 수 있는데, 예전엔 그래서 늘 0.3초(100+200ms)를 쉬고 눌렀다.
+    # 2026-12-10: 쉬지 않고 바로 누르고, 0.3초 안에 선택 표시가 안 뜨면 아래에서 다시 누른다.
+    n = len(seats)
+    taken = set()
+    for pick_try in range(SEAT_PICK_TRIES):
+        # 2명이면 한 자리만 눌러도 옆자리가 자동으로 같이 잡히는데, 원하지 않는 쪽 옆자리가 잡힐 수 있어요.
+        # 그래서 '정확히 고른 2자리'가 선택됐는지 확인하고, 아니면 선택을 풀고 반대쪽 자리부터 다시 눌러요.
+        want = {s["loc"] for s in seats}
+        active = []
+        for order in (list(seats), list(reversed(seats)), list(seats), list(reversed(seats))):
+            for attempt in range(2):
+                for s in order:
+                    active = page.evaluate(ACTIVE_SEATS_JS)
+                    if len(active) >= n:
+                        break
+                    if any(a["loc"] == s["loc"] for a in active):
+                        continue
+                    r = page.evaluate(CLICK_SEAT_JS, s["loc"])
+                    if not r.get("ok"):
+                        if r.get("why") == "장애인석":
+                            EXCLUDE_LOCS.add(s["loc"])
+                        raise RuntimeError(f"{seat_name(s)} 선택 실패: {r.get('why')}")
+                    wait_active_more(page, len(active), 300)   # 2026-12-10: 고정 150ms → 선택 표시가 뜨면 바로
+                active = page.evaluate(ACTIVE_SEATS_JS)
+                if len(active) >= n:
+                    break
+                page.wait_for_timeout(150)   # 클릭이 안 먹었으면 잠깐 기다렸다가 다시 (12/9: 500 → 250, 12/10: → 150)
+            if {a["loc"] for a in active} == want:
+                break
+            if active:
+                print(f"\n[{now()}] 원하지 않는 자리가 선택됨 {[a['name'] for a in active]} → 풀고 다시 선택")
+            for _ in range(6):               # 선택 모두 풀기
+                active = page.evaluate(ACTIVE_SEATS_JS)
+                if not active:
+                    break
+                page.evaluate(CLICK_SEAT_JS, active[0]["loc"])
+                page.wait_for_timeout(250)
+            active = page.evaluate(ACTIVE_SEATS_JS)
+        if {a["loc"] for a in active} != want:
+            dump_debug(page, "seat_select")
+            raise RuntimeError(f"고른 2연석({', '.join(seat_name(s) for s in seats)})이 정확히 선택되지 않아 진행하지 않아요 "
+                               f"(지금 {[a['name'] for a in active]})")
+        if prime_only and not all(a.get("prime") for a in active):
+            raise RuntimeError(f"자동 선택된 좌석에 일반석이 섞여 있어 진행하지 않아요: {[a['name'] for a in active]}")
+        if any(a["pref"] or a["loc"] in EXCLUDE_LOCS for a in active):
+            raise RuntimeError(f"자동 선택된 좌석에 장애인석이 섞여 있어 진행하지 않아요: {[a['name'] for a in active]}")
+        names = ", ".join(a["name"] for a in active)
+        bmark("좌석선택")
+        print(f"[{now()}] 선택된 좌석: {names}")
+
+        try:
+            click_text(page, "선택완료", timeout=4)
+        except RuntimeError:
+            dump_debug(page, "seat_select")
+            raise RuntimeError("좌석을 눌렀는데 선택완료가 활성화되지 않았어요.")
+
+        # 결과 기다리기: 결제하기 버튼이 활성화되면 성공 / '이미 예매 중' 창이면 다른 자리로
+        result = None
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            result = page.evaluate(AFTER_SELECT_DONE_JS)
+            if result in ("ok", "taken"):
+                break
+            if page_state(page).get("netfunnel"):
+                deadline = time.time() + 10      # 대기열 화면이면 더 기다려요
+            page.wait_for_timeout(40)
+        bmark(f"선택완료({result})")
+        if result == "ok":
+            break
+        if result != "taken":
+            dump_debug(page, "after_select_done")
+            st = page_state(page)
+            raise RuntimeError(f"선택완료 후 결제하기 버튼이 안 나왔어요 → {st.get('url')} / 팝업: {st.get('modals')}")
+
+        # 다른 사람이 먼저 잡은 자리
+        taken.update(a["loc"] for a in active)
+        page.evaluate(CLOSE_TAKEN_POPUP_JS)
+        print(f"[{now()}] ✋ {names}: 다른 사람이 먼저 예매 중 → 다른 자리 찾는 중")
+        page.wait_for_timeout(500)
+        info = page.evaluate(SEAT_MAP_INFO_JS)
+        enabled = set(info["enabled"]) - taken
+        usable = [x for x in (all_seats or []) if x["loc"] in enabled]
+        new_pick, _ = pick_seats(usable, n, prime_only=prime_only)
+        if not new_pick:
+            raise SeatTaken(f"{names}은(는) 다른 사람이 먼저 예매 중이고, 조건에 맞는 남은 자리가 없어요.")
+        seats = new_pick
+        print(f"[{now()}] 다시 시도: {', '.join(seat_name(x) for x in seats)}")
+    else:
+        raise SeatTaken("고른 자리마다 다른 사람이 먼저 예매 중이었어요.")
+
+    # 6) 'N원 결제하기'
+    pay = click_text(page, "결제하기", exact=False, timeout=8)
+    wait_through_queue(page)
+    deadline = time.time() + 8
+    while time.time() < deadline and not page.evaluate(CONFIRM_SHEET_JS):
+        page.wait_for_timeout(40)
+    sheet = page.evaluate(CONFIRM_SHEET_JS)
+    bmark("결제하기")
+    print(f"[{now()}] ✅ '{pay.get('text')}' 클릭 완료"
+          + (" → '결제 전 확인해 주세요' 안내창 (좌석 잡힘)" if sheet else f" → {page.url}"))
+    print(f"[{now()}] {bmarks_line()}")
+    BOOK_MARKS.clear()      # 뒤(토스 QR 등)에서 멈춰도 같은 줄을 또 남기지 않게
+
+    if not sheet:
+        dump_debug(page, "after_pay")
+        raise RuntimeError("결제하기를 눌렀는데 '결제 전 확인' 안내창이 안 떴어요.")
+
+    seat_line = (f"{th['name']} · {MOVIE_KEYWORD} {hall} ({show.get('sbtdivNm', '')})\n"
+                 f"{int(d[4:6])}/{int(d[6:])} {hhmm} · 일반 {len(seats)}명\n좌석: {names}")
+    if not GO_TO_TOSS_QR:
+        telegram(f"🎟 CGV 결제 직전 도착! ({reason})\n{seat_line}\n"
+                 f"컴퓨터에서 '결제 전 확인' 창의 [결제하기]를 누르고 결제를 마무리하세요!")
+        return "sheet"
+
+    return pay_with_toss(page, reason, seat_line)
+
+
+# ------------------------------ 메인 ------------------------------
+def keep_awake(on=True):
+    """윈도우에서 프로그램 실행 중에는 절전 모드로 안 들어가게 합니다. 화면 끄기는 그대로 허용."""
+    if not KEEP_AWAKE:
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if on else ES_CONTINUOUS
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        if on:
+            print(f"[{now()}] 절전 방지 켜짐 (화면은 꺼져도 감시는 계속돼요)")
+    except Exception:
+        pass
+
+
+def launch(p):
+    """CGV 전용 크롬을 연다."""
+    kwargs = dict(user_data_dir=PROFILE_DIR, headless=False, viewport={"width": 600, "height": 950},
+                  locale="ko-KR",
+                  chromium_sandbox=True,   # '--no-sandbox' 경고 제거
+                  # 화면 잠금/최소화/다른 창에 가려져도 페이지가 멈추거나 느려지지 않게
+                  args=["--disable-backgrounding-occluded-windows",
+                        "--disable-renderer-backgrounding",
+                        "--disable-background-timer-throttling"])
+    if BROWSER_CHANNEL:
+        kwargs["channel"] = BROWSER_CHANNEL
+    try:
+        ctx = p.chromium.launch_persistent_context(**kwargs)
+    except Exception:
+        kwargs.pop("channel", None)
+        ctx = p.chromium.launch_persistent_context(**kwargs)
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    page.on("dialog", lambda dlg: (print(f"\n[{now()}] 알림창: {dlg.message}"), dlg.accept()))
+    return ctx, page
+
+
+def query(job):
+    """CGV 탭의 [불러오기]·[좌석 배치 보기]: 크롬을 잠깐 열어 목록만 가져오고 닫는다."""
+    import cgv_gui
+    with sync_playwright() as p:
+        ctx, page = launch(p)
+        try:
+            safe_goto(page, CINEMA_URL)
+            if job["mode"] == "seatmap":
+                return cgv_gui.seat_map(page, job["site_no"], job["screen"])
+            return cgv_gui.catalog(page, job.get("site_no"))
+        finally:
+            ctx.close()
+
+
+def main(chosen=None, jobs=None):
+    if chosen is None:              # 이 파일을 직접 실행한 경우: 마지막에 저장한 설정 그대로
+        from cgv_gui import decrypt_pw
+        chosen = load_settings()
+        chosen.update(login_pw=decrypt_pw(chosen.get("login_pw_enc", "")), save_login=bool(chosen.get("login_id")))
+    keep_awake(True)
+    with sync_playwright() as p:
+        ctx, page = launch(p)
+        ctx.on("close", lambda *_: BROWSER_CLOSED.__setitem__("v", True))
+        safe_goto(page, CINEMA_URL)
+        jobs = jobs or [chosen]
+        for s in jobs[1:]:
+            print(f"[{now()}] 함께 감시: {s['theater_name']} / '{s['movie_keyword']}' {s['screen_keyword'] or '(전체 상영관)'} / "
+                  f"{', '.join(d[4:6] + '/' + d[6:] for d in s['dates'])}")
+        apply_settings(chosen)
+        ensure_login(page)            # 극장별 예매 화면 + 첫 날짜까지 열어 둠
+        resolve_site_nos(page)        # 극장 번호가 비어 있는 극장(의정부) 번호 확인
+        if TELEGRAM_TEST_ON_START:
+            mode = " [테스트 모드]" if TEST_MODE else ""
+            names = " / ".join(f"{s['movie_keyword']} {s['screen_keyword']}".strip() for s in jobs)
+            if note(f"✅ CGV {names} 감시를 시작했어요{mode}. "
+                        f"결제 화면까지 가면 여기로 알려드릴게요."):
+                print(f"[{now()}] 텔레그램 테스트 알림 전송 완료")
+        if TEST_MODE and TEST_START_DELAY_SEC:
+            print(f"\n[테스트] {TEST_START_DELAY_SEC}초 뒤에 예매를 시도해요. 지금 Win+L로 화면을 잠그고 휴대폰 텔레그램을 보세요.")
+            for left in range(TEST_START_DELAY_SEC, 0, -5):
+                print(f"\r[테스트] {left}초 남음...   ", end="", flush=True)
+                time.sleep(5)
+            print()
+            open_cinema_page(page)
+        page_opened_at = time.time()
+
+        th = THEATERS[0]
+        site = th["site_no"]
+        # 감시 목록의 항목마다 따로 갖는 기록:
+        #   known (날짜, 회차) -> 마지막 잔여석 수 / tried (회차, 좌석) -> 시도 횟수 / recheck 좌석을 다시 볼 회차
+        #   cache (날짜, 회차) -> 마지막 좌석 판정 / opened 상영표가 열린 날짜 / announced 회차를 알린 날짜
+        #   signal 신호용 날짜 중 영화가 뜬 것 / summary 상태 줄 / center 중앙 블럭 / done 결제 건수
+        states = [{"known": {}, "tried": {}, "recheck": set(), "cache": {}, "opened": set(), "announced": set(), "looked": set(),
+                   "signal": set(), "summary": {}, "center": {}, "warned": set(), "done": 0, "cycle": 0,
+                   "reset": time.time(), "over": False} for _ in jobs]
+        turn = -1
+        errors = 0
+        last_closed_reload = 0.0
+        print(f"[{now()}] 감시 시작: {th['name']} {SCREEN_KEYWORD} / "
+              f"{', '.join(d[6:] + '일' for d in DATES)} / 열 {'>'.join(ROW_PRIORITY)} / 중앙블럭 2연석 (Ctrl+C로 종료)\n")
+
+        last_click = [time.time()]             # 시작 화면이 방금 날짜를 하나 띄웠어요
+        err_times, slow_until = [], [0.0]      # 오류가 잦으면 잠시 천천히 (아래 except)
+
+        def paced_refresh(page, th, d):
+            """날짜 버튼을 누를 때마다 직전 클릭과 POLL_SEC초 간격을 둡니다 (19 -1초- 20 -1초- 19 ...).
+            오류가 잦아 천천히 하는 중이면 SLOW_POLL_SEC 이상."""
+            gap = max(POLL_SEC, SLOW_POLL_SEC) if time.time() < slow_until[0] else POLL_SEC
+            wait = gap - (time.time() - last_click[0])
+            if wait > 0:
+                page.wait_for_timeout(int(wait * 1000))
+            last_click[0] = time.time()          # 클릭 시점 기준 (응답 기다리는 시간은 간격에 포함)
+            return refresh(page, th, d)
+
+        def back_to_watch():
+            nonlocal page_opened_at
+            if not open_cinema_page(page):
+                raise LoggedOut()
+            page_opened_at = time.time()
+            last_click[0] = time.time()          # 화면을 새로 열면서 날짜를 하나 눌렀어요
+
+        while True:
+            t0 = time.time()
+            if all(s["over"] for s in states):
+                print(f"[{now()}] 모든 항목의 예매를 마쳐서 끝낼게요.")
+                break
+            turn = (turn + 1) % len(jobs)
+            while states[turn]["over"]:
+                turn = (turn + 1) % len(jobs)
+            st = states[turn]
+            if len(jobs) > 1:                         # 이번 차례의 설정으로 바꾼다
+                use_job(jobs[turn])
+                CENTER_INFO.update(st["center"])
+                CENTER_WARNED.update(st["warned"])
+                if THEATERS[0]["site_no"] != site:
+                    CUR["site"] = CUR["date"] = None
+            th, site = THEATERS[0], THEATERS[0]["site_no"]
+            known, tried, recheck, seat_cache = st["known"], st["tried"], st["recheck"], st["cache"]
+            opened, announced, signal_seen, last_summary = st["opened"], st["announced"], st["signal"], st["summary"]
+            st["cycle"] += 1
+            cycle = st["cycle"]
+            if time.time() - st["reset"] > 600:       # 10분마다 시도 기록 초기화
+                tried.clear()
+                st["reset"] = time.time()
+            try:
+                if time.time() - page_opened_at > RELOAD_PAGE_EVERY_MIN * 60:
+                    back_to_watch()
+
+                # 신호용 날짜(16~18일) 확인: 어벤져스가 뜨면 곧 19·20일도 열려요
+                # 감시 날짜 상영표가 이미 다 열렸으면 그 날짜를 직접 보면 되니 신호용 날짜는 안 봐요
+                all_open = all(d in opened for d in DATES)
+                pending_signal = [] if all_open else [d for d in SIGNAL_DATES if d not in signal_seen]
+                if all_open:
+                    last_summary.pop("sig", None)
+                if pending_signal and cycle % SIGNAL_EVERY == 0:
+                    sd = pending_signal[(cycle // SIGNAL_EVERY) % len(pending_signal)]
+                    first_sig = sd not in st["looked"]
+                    st["looked"].add(sd)
+                    try:
+                        sdata, _ = paced_refresh(page, th, sd)
+                        mv = [x for x in sdata if MOVIE_KEYWORD in (x.get("movNm") or x.get("prodNm") or "")]
+                        if mv:
+                            signal_seen.add(sd)
+                            imax = sorted({f"{x['scnsrtTm'][:2]}:{x['scnsrtTm'][2:4]}" for x in mv
+                                           if hall_match(SCREEN_KEYWORD, x.get("scnsNm"))})
+                            beep(3)
+                            scr = SCREEN_KEYWORD or "전체"
+                            print(f"\n[{now()}] 🚨 {int(sd[6:])}일 '{MOVIE_KEYWORD}' 예매 오픈! ({scr} {', '.join(imax) or '없음'})")
+                            first_sig or telegram(f"🚨 CGV {th['name']} '{MOVIE_KEYWORD}' {int(sd[6:])}일 예매가 열렸어요! "
+                                     f"({scr} {', '.join(imax) or '회차 없음'})\n"
+                                     f"곧 {'·'.join(str(int(x[6:])) for x in DATES)}일도 열릴 거예요. 계속 지켜볼게요.")
+                    except DateNotOpen:
+                        pass
+                    last_summary["sig"] = ("신호 " + ",".join(f"{d[6:]}일" for d in sorted(signal_seen)) + " 오픈"
+                                           if signal_seen else "신호 " + ",".join(x[6:] for x in SIGNAL_DATES) + "일 아직")
+
+                candidates = []       # (prio, show, pick, sig, seats)
+                closed = []
+                fresh_t = None        # 이번 바퀴에 새로 찾은 자리가 있으면 그 시각
+                visits = st.setdefault("visits", {})    # 날짜 → 본 횟수 (FULL_RECHECK_EVERY)
+                for _th, d, dummy in rotation_for(cycle, opened):
+                    if dummy:
+                        # 날짜를 하나만 골랐을 때: 다음 날을 한 번 눌러 둬야 다시 눌렀을 때 새로고침돼요
+                        if pending_signal and cycle % SIGNAL_EVERY == 0:
+                            continue               # 방금 신호용 날짜를 눌렀으니 생략
+                        try:
+                            paced_refresh(page, th, d)
+                        except DateNotOpen:
+                            fallback = next((x for x in SIGNAL_DATES), None)
+                            if fallback:
+                                try:
+                                    paced_refresh(page, th, fallback)
+                                except DateNotOpen:
+                                    pass
+                        continue
+                    first_look = d not in st["looked"]      # 켜자마자 이미 열려 있던 건 알리지 않음
+                    st["looked"].add(d)
+                    if d not in opened and not page.evaluate(DATE_READY_JS, d[6:]):
+                        # 12/14: 아직 안 열린 날짜는 간격(POLL_SEC)을 기다리지 않고 바로 다음 날짜로.
+                        # 열렸는지는 아래에서 CLOSED_CHECK_SEC마다 날짜 목록으로 따로 확인한다.
+                        closed.append(d)
+                        last_summary[d] = f"{d[6:]}일 아직 안 열림"
+                        continue
+                    try:
+                        data, _ = paced_refresh(page, th, d)
+                    except DateNotOpen:
+                        closed.append(d)
+                        last_summary[d] = f"{d[6:]}일 아직 안 열림"
+                        continue
+                    if errors >= 15:       # 막혔다가 풀린 때를 남긴다 (얼마나 막혔는지 확인용)
+                        print(f"\n[{now()}] ✅ 오류 {errors}번 뒤에 다시 정상으로 조회돼요.")
+                    errors = 0
+                    if d not in opened:
+                        opened.add(d)
+                        print(f"\n[{now()}] 📅 {d[6:]}일 상영표가 열렸어요")
+                    shows = [x for x in data
+                             if MOVIE_KEYWORD in (x.get("movNm") or x.get("prodNm") or "")
+                             and hall_match(SCREEN_KEYWORD, x.get("scnsNm"))]
+                    if SUBTITLE_FILTER:
+                        shows = [x for x in shows if x.get("sbtdivNm") == SUBTITLE_FILTER]
+                    if shows and d not in announced:
+                        announced.add(d)
+                        times = ", ".join(f"{x['scnsrtTm'][:2]}:{x['scnsrtTm'][2:4]}" for x in
+                                          sorted(shows, key=lambda s: s["scnsrtTm"]))
+                        beep(2)
+                        print(f"\n[{now()}] 🆕 {d[6:]}일 {SCREEN_KEYWORD} 회차 오픈: {times}")
+                        first_look or telegram(f"🆕 CGV {th['name']} {SCREEN_KEYWORD} '{MOVIE_KEYWORD}' {int(d[6:])}일 회차 오픈: {times}\n"
+                                 f"조건에 맞는 자리 찾는 중...")
+                    summary = []
+                    visits[d] = visits.get(d, 0) + 1
+                    for x in sorted(shows, key=lambda s: s["scnsrtTm"]):
+                        hhmm = x["scnsrtTm"][:4]
+                        tier = time_tier(hhmm)
+                        if tier is None or too_soon(d, hhmm) or night_skipped(hhmm):
+                            continue
+                        key = (d, x["scnSseq"])
+                        fr = int(x.get("frSeatCnt") or 0)
+                        summary.append(f"{hhmm[:2]}:{hhmm[2:]}={fr}")
+                        if (key in known and fr == known[key] and key not in recheck
+                                and visits[d] % FULL_RECHECK_EVERY != 0):
+                            if key in seat_cache:
+                                candidates.append(seat_cache[key])
+                            continue
+                        recheck.discard(key)
+                        known[key] = fr
+                        seat_cache.pop(key, None)
+                        seats = page.evaluate(SEAT_JS, {"site": site, "d": d,
+                                                        "scns": x["scnsNo"], "seq": x["scnSseq"]})
+                        if not CENTER_INFO:
+                            update_center_info(seats)
+                        pick, ok = pick_seats(seats, SEATS_N)
+                        if not pick:
+                            continue
+                        sig = (key, tuple(s["loc"] for s in pick))
+                        if DATE_BEFORE_SEAT:
+                            prio = (tier, d, seat_score(pick), hhmm)
+                        else:
+                            prio = (tier, seat_score(pick), d, hhmm)
+                        print(f"\n[{now()}] ✔ 조건 맞는 자리: {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} "
+                              f"{', '.join(seat_name(s) for s in pick)}")
+                        seat_cache[key] = (prio, x, pick, sig, seats)
+                        candidates.append(seat_cache[key])
+                        if tried.get(sig, 0) < MAX_TRIES:
+                            fresh_t = fresh_t or time.time()
+                    last_summary[d] = f"{d[6:]}일 " + (" ".join(summary) or "대상 회차 없음")
+                    if fresh_t:
+                        # 새로 찾은 자리가 있으면 남은 날짜를 다 돌기 전에 바로 예매한다.
+                        # (2026-12-09: 예전엔 날짜를 끝까지 다 본 뒤 예매해서, 날짜 6개면 발견 뒤 최대 3.75초를 그냥 보냈다)
+                        break
+
+                print(f"\r[{now()}] #{cycle} " + " | ".join(last_summary.get(d, "") for d in DATES + ["sig"]) + "   ",
+                      end="", flush=True)
+
+                st["center"], st["warned"] = dict(CENTER_INFO), set(CENTER_WARNED)
+                if len(closed) == len(DATES) and len([s for s in states if not s["over"]]) > 1:
+                    continue                # 다른 항목을 먼저 본다 (날짜 클릭 간격은 paced_refresh가 지킴)
+                if len(closed) == len(DATES):
+                    # 날짜가 아직 하나도 안 열림 -> 천천히 화면을 새로 열어 확인
+                    if time.time() - last_closed_reload > RELOAD_WHEN_CLOSED_SEC:
+                        last_closed_reload = time.time()
+                        back_to_watch()
+                    time.sleep(RELOAD_WHEN_CLOSED_SEC / 3)
+                    continue
+                if closed and time.time() - st.get("closed_check", 0) > CLOSED_CHECK_SEC:
+                    # 한쪽 날짜만 열림 -> 화면을 새로 열지 않고 날짜 목록만 가볍게 받아 확인,
+                    # 안 열린 날짜가 목록에 생기면 그때 화면을 새로 열어 날짜 버튼을 띄우고 바로 감시에 넣는다
+                    st["closed_check"] = time.time()
+                    try:
+                        txt = page.evaluate(cgv_gui.FETCH_JS, "/api/v1/booking/searchSiteScnscYmdListBySite"
+                                                              f"?coCd=A420&siteNo={site}")
+                        ymds = {x.get("scnYmd") for x in (json.loads(txt).get("data") or [])}
+                        tried_at = st.setdefault("open_reload", {})   # 같은 날짜로 화면을 너무 자주 새로 열지 않게
+                        now_open = [d for d in closed if d in ymds
+                                    and time.time() - tried_at.get(d, 0) > RELOAD_WHEN_CLOSED_SEC]
+                        if now_open:
+                            for d in now_open:
+                                tried_at[d] = time.time()
+                            print(f"\n[{now()}] 📅 {', '.join(d[6:] + '일' for d in now_open)} 날짜가 열렸어요 → 바로 감시에 넣어요")
+                            last_closed_reload = time.time()
+                            back_to_watch()
+                    except Exception as e:
+                        # 날짜 목록을 못 받으면 예전처럼 30초마다 화면을 새로 열어 확인
+                        log_detail(f"  날짜 목록 확인 실패: {str(e)[:120]}")
+                        if time.time() - last_closed_reload > RELOAD_WHEN_CLOSED_SEC:
+                            last_closed_reload = time.time()
+                            back_to_watch()
+
+                candidates = [c for c in candidates if tried.get(c[3], 0) < MAX_TRIES]
+                if candidates:
+                    _, show, pick, sig, all_seats = min(candidates, key=lambda c: c[0])
+                    key = sig[0]
+                    FOUND_T[0] = fresh_t
+                    tried[sig] = tried.get(sig, 0) + 1
+                    tier = time_tier(show["scnsrtTm"][:4])
+                    lo, hi = TIME_TIERS[tier]
+                    reason = (f"{tier + 1}순위 {lo[:2]}:{lo[2:]}~" + (f"{hi[:2]}:{hi[2:]}" if hi < "2900" else "")
+                              + f" · {SEATS_N}연석")
+                    beep(3)
+                    when = (f"{th['name']} {MOVIE_KEYWORD} {show.get('scnsNm') or SCREEN_KEYWORD} {int(show['scnYmd'][6:])}일 "
+                            f"{show['scnsrtTm'][:2]}:{show['scnsrtTm'][2:4]} "
+                            f"{show.get('sbtdivNm', '')} {', '.join(seat_name(x) for x in pick)}")
+                    if tried[sig] == 1:
+                        telegram(f"🔔 CGV 자리 발견! ({reason}) {when} → 예매 시도 중 (곧 QR 보내드릴게요)")
+                    try:
+                        outcome = book(page, th, show, pick, reason, all_seats)
+                        seat_cache.pop(key, None)
+                        if outcome == "paid":
+                            st["done"] += 1
+                            beep(5)
+                            note(f"🎉 결제 완료! {when} (지금까지 {st['done']}건)\n"
+                                     f"CGV 앱에서 예매 내역을 꼭 확인하세요.")
+                        elif outcome == "left":
+                            note(f"ℹ 토스 화면이 넘어갔어요 ({when}). 결제됐는지 CGV 앱에서 확인해 주세요. "
+                                     f"(결제가 안 됐으면 감시는 계속돼요)")
+                        elif outcome == "timeout":
+                            note(f"⌛ {QR_RESEND_MIN}분 동안 결제가 안 돼서 자리를 놓아줬어요 ({when}). 감시를 다시 시작해요.")
+                        elif outcome == "sheet":
+                            beep(5)
+                            popup("결제 직전 안내창에서 멈췄어요. 결제를 마친 뒤 [확인]을 누르면 감시를 다시 시작해요.")
+                        print(f"\n[{now()}] ↩ 감시로 돌아갑니다 (결제 완료 {st['done']}건)")
+                        if MAX_BOOKINGS and st["done"] >= MAX_BOOKINGS:
+                            st["over"] = True
+                            left = sum(not s["over"] for s in states)
+                            note(f"✅ {MOVIE_KEYWORD} 목표 {MAX_BOOKINGS}건 예매를 마쳤어요. "
+                                     + (f"나머지 {left}개는 계속 감시해요." if left else "감시를 끝낼게요."))
+                            print(f"[{now()}] {MOVIE_KEYWORD} 목표 {MAX_BOOKINGS}건 달성")
+                            if not left:
+                                break
+                        tried.pop(sig, None)
+                        recheck.add(key)
+                        back_to_watch()
+                    except SeatTaken as e:
+                        print(f"\n[{now()}] ✋ 놓쳤어요: {e} → 감시 계속")
+                        telegram(f"✋ 놓쳤어요 ({when}): {str(e)[:200]} 감시는 계속해요.")   # 사용자 요청(12/9): 놓친 것도 알림
+                        seat_cache.pop(key, None)
+                        recheck.add(key)
+                        back_to_watch()
+                    except LoggedOut:
+                        raise
+                    except Exception as e:
+                        print(f"\n[{now()}] ⚠ 예매 진행 실패 ({tried[sig]}/{MAX_TRIES}번째): {e}")
+                        import traceback
+                        log_detail(f"  화면: {page_state(page)}\n" + traceback.format_exc())
+                        dump_debug(page, "fail")
+                        telegram(f"⚠ 예매 시도 실패 {tried[sig]}/{MAX_TRIES} ({reason}, {when})\n"
+                                 f"{str(e)[:300]}\n"
+                                 + ("바로 다시 시도해요." if tried[sig] < MAX_TRIES else "감시는 계속해요."))
+                        seat_cache.pop(key, None)
+                        recheck.add(key)
+                        back_to_watch()
+            except KeyboardInterrupt:
+                raise
+            except LoggedOut:
+                beep(3)
+                print(f"\n[{now()}] ⚠ 로그인이 풀렸어요. (다른 기기/브라우저에서 같은 아이디로 로그인하면 풀릴 수 있어요)")
+                telegram("⚠ CGV 로그인이 풀려서 감시가 멈췄어요. 컴퓨터에서 다시 로그인해 주세요.")   # 사용자 요청으로 유지
+                ensure_login(page)
+                page_opened_at = time.time()
+                errors = 0
+            except Exception as e:
+                if browser_gone(e):
+                    print(f"\n[{now()}] 크롬 창이 닫혀서 프로그램을 끝낼게요.")
+                    break
+                errors += 1
+                print(f"\n[{now()}] 오류({errors}): {e}")
+                # 간격을 짧게(예: 0.5초) 했을 때 CGV가 막기 시작하면 잠시 천천히 (2026-12-08 날짜 6개·0.5초로 바꾸며 추가)
+                err_times[:] = [t for t in err_times if time.time() - t < SLOW_WINDOW_SEC] + [time.time()]
+                if POLL_SEC < SLOW_POLL_SEC and len(err_times) >= SLOW_AFTER_ERRORS and time.time() >= slow_until[0]:
+                    slow_until[0] = time.time() + SLOW_FOR_SEC
+                    print(f"[{now()}] {SLOW_WINDOW_SEC // 60}분 안에 오류가 {len(err_times)}번 나서 "
+                          f"{SLOW_FOR_SEC // 60}분 동안 {SLOW_POLL_SEC:g}초 간격으로 천천히 볼게요.")
+                import traceback
+                log_detail(f"  화면: {page_state(page)} / CUR={CUR}\n" + traceback.format_exc())
+                CUR["site"] = CUR["date"] = None
+                if errors % 3 == 0:
+                    try:
+                        open_cinema_page(page)
+                        page_opened_at = time.time()
+                    except Exception:
+                        pass
+                if errors >= 15:
+                    beep(2)
+                    print("오류가 계속돼요. 로그인 상태를 확인해 주세요. 30초 후 다시 시도합니다.")
+                    time.sleep(30)
+
+            try:
+                page.wait_for_timeout(10)   # 간격 조절은 날짜 클릭마다 paced_refresh() 에서
+            except Exception as e:
+                if browser_gone(e):
+                    print(f"\n[{now()}] 크롬 창이 닫혀서 프로그램을 끝낼게요.")
+                    break
+                raise
+
+if __name__ == "__main__":
+    # exe로 실행하면 exe가 있는 폴더를 기준으로 (로그인 정보 cgv_profile 폴더를 그대로 사용)
+    if getattr(sys, "frozen", False):
+        import os
+        os.chdir(os.path.dirname(sys.executable))
+    # 윈도우 콘솔(cp949)에서 이모지/특수문자 출력 때문에 죽지 않도록
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    start_log()
+    # 두 번 켜지지 않게 (같은 로그인 프로필을 두 프로그램이 같이 쓰면 오류가 나요)
+    try:
+        import ctypes
+        _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "CGV_AutoBooking_SingleInstance")
+        if ctypes.windll.kernel32.GetLastError() == 183:
+            popup("CGV 자동예매가 이미 실행 중이에요.\n먼저 켜 둔 프로그램의 크롬 창을 닫고 다시 실행하세요.")
+            sys.exit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n종료합니다.")
+    except Exception as e:
+        import traceback
+        msg = traceback.format_exc()
+        if browser_gone(e):
+            print(f"\n[{now()}] 크롬 창이 닫혀서 프로그램을 끝낼게요.")
+            sys.exit(0)
+        print("\n\n===== 오류로 종료됐어요 =====")
+        print(msg)
+        with open("error_log.txt", "a", encoding="utf-8") as f:
+            f.write(f"\n[{datetime.datetime.now()}]\n{msg}")
+        print("위 내용이 error_log.txt에도 저장됐어요. 이 내용을 그대로 보내주세요.")
+        popup(f"오류로 프로그램이 멈췄어요.\n\n{str(e)[:300]}\n\n자세한 내용은 logs 폴더의 실행 기록에 있어요.")

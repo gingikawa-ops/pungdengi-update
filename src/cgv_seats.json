@@ -1,0 +1,215 @@
+{
+ "0013": {
+  "2관 (Laser)": {
+   "rows": "HGFIJE",
+   "block": [
+    5,
+    11
+   ],
+   "center": [
+    8
+   ]
+  },
+  "7관 (Laser)": {
+   "rows": "IHGJKF",
+   "block": [
+    3,
+    12
+   ],
+   "center": [
+    8,
+    9
+   ]
+  },
+  "템퍼 시네마 A[CINE de CHEF]": {
+   "rows": "HGFIJE",
+   "block": [
+    5,
+    11
+   ],
+   "center": [
+    8
+   ]
+  },
+  "템퍼 시네마 B[CINE de CHEF]": {
+   "rows": "IHGJKF",
+   "block": [
+    3,
+    12
+   ],
+   "center": [
+    8,
+    9
+   ]
+  },
+  "1관[세포랩관] (Laser)": {
+   "rows": "HGFIJE",
+   "block": [
+    5,
+    13
+   ],
+   "center": [
+    9
+   ]
+  },
+  "4DX관": {
+   "rows": "FEDGHC",
+   "block": [
+    5,
+    12
+   ],
+   "center": [
+    8,
+    9
+   ],
+   "note": "뒤쪽 가운데는 PRIME석이라 더 비쌀 수 있어요"
+  },
+  "SCREENX관 (리클라이너) with PRIVATE BOX": {
+   "rows": "EDCFGB",
+   "block": [
+    5,
+    17
+   ],
+   "center": [
+    11
+   ]
+  },
+  "5관 (Laser)": {
+   "rows": "FEDGHC",
+   "block": [
+    5,
+    17
+   ],
+   "center": [
+    11
+   ]
+  },
+  "6관 (Laser)": {
+   "rows": "IHGJKF",
+   "block": [
+    5,
+    14
+   ],
+   "center": [
+    8,
+    9
+   ]
+  },
+  "11관 (Laser)": {
+   "rows": "HGFIJE",
+   "block": [
+    3,
+    15
+   ],
+   "center": [
+    9
+   ]
+  },
+  "12관[Business] (Laser)": {
+   "rows": "HGFIJE",
+   "block": [
+    3,
+    15
+   ],
+   "center": [
+    9
+   ]
+  },
+  "13관 (Laser)": {
+   "rows": "GFEHID",
+   "block": [
+    5,
+    17
+   ],
+   "center": [
+    11
+   ]
+  },
+  "14관[SCREENX] (Laser)": {
+   "rows": "FEDGHC",
+   "block": [
+    3,
+    11
+   ],
+   "center": [
+    7
+   ]
+  },
+  "15관 (Laser)": {
+   "rows": "HGFIJE",
+   "block": [
+    6,
+    20
+   ],
+   "center": [
+    13
+   ]
+  },
+  "16관 (Laser)": {
+   "rows": "FEDGHC",
+   "block": [
+    3,
+    14
+   ],
+   "center": [
+    8,
+    9
+   ]
+  },
+  "17관 (Laser)": {
+   "rows": "FEDGHC",
+   "block": [
+    3,
+    17
+   ],
+   "center": [
+    10
+   ]
+  },
+  "18관 (Laser)": {
+   "rows": "EDCFG",
+   "block": [
+    3,
+    14
+   ],
+   "center": [
+    8,
+    9
+   ]
+  },
+  "박찬욱관[CGV아트하우스]": {
+   "rows": "EDCFG",
+   "block": [
+    3,
+    14
+   ],
+   "center": [
+    8,
+    9
+   ]
+  },
+  "IMAX관": {
+   "rows": "HGFIJE",
+   "block": [
+    16,
+    29
+   ],
+   "center": [
+    22,
+    23
+   ],
+   "note": "기존에 쓰던 설정"
+  },
+  "17관[PREMIUM] (Laser)": {
+   "rows": "J",
+   "block": [
+    5,
+    8
+   ],
+   "center": [
+    6,
+    7
+   ]
+  }
+ }
+}

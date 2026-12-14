@@ -1,0 +1,28 @@
+{
+ "1351": {
+  "DOLBY CINEMA [Laser]": {
+   "rows": "IHGJKF",
+   "block": [
+    9,
+    16
+   ],
+   "center": [
+    12,
+    13
+   ]
+  }
+ },
+ "0019": {
+  "DOLBY CINEMA [Laser]": {
+   "rows": "HGFIJE",
+   "block": [
+    7,
+    18
+   ],
+   "center": [
+    12,
+    13
+   ]
+  }
+ }
+}

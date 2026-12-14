@@ -1,0 +1,238 @@
+"""풍뎅이 — 팝콘D플레이 / 네이버 예약 / CGV / 메가박스 / 크롬 녹화기를 한 프로그램에서.
+
+exe --run-cgv <폴더>  : (내부용) CGV 자동예매를 하위 프로세스로 실행
+"""
+import ctypes
+import os
+import sys
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+# exe로 실행해도 사용자 PC에 설치된 Playwright 브라우저를 쓰도록
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(Path(os.environ["LOCALAPPDATA"]) / "ms-playwright"))
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# 배포용: 다른 코드를 읽기 전에 새 버전부터 받는다 (self_update.py). 받았으면 새 app_main으로 다시 시작.
+if sys.argv[1:2] != ["--run-cgv"] and not os.environ.get("PUNGDENGI_UPDATED"):
+    os.environ["PUNGDENGI_UPDATED"] = "1"       # CGV 하위 프로세스도 다시 확인하지 않게
+    try:
+        import self_update
+        _updated = self_update.run()
+    except Exception:
+        _updated = False
+    if _updated:
+        import runpy
+        runpy.run_path(__file__, run_name=__name__)
+        sys.exit()
+
+import ui_common as U  # noqa: E402
+
+TABS = [  # (키, 아이콘, 이름, 설명)
+    ("popcon", "🍿", "팝콘D플레이", "취소표 감시"),
+    ("naver", "N", "네이버 예약", "오픈런 새로고침"),
+    ("cgv", "🎬", "CGV", "자동 예매"),
+    ("mega", "🎞", "메가박스", "자동 감시"),
+    ("rec", "⏺", "크롬 녹화기", "작업을 코드로"),
+]
+
+
+class SideItem(tk.Frame):
+    def __init__(self, master, icon, title, sub, command):
+        super().__init__(master, background=U.SIDEBAR, cursor="hand2")
+        self.command = command
+        self.bar = tk.Frame(self, background=U.SIDEBAR, width=4)
+        self.bar.pack(side="left", fill="y")
+        self.ic = tk.Label(self, text=icon, width=3, background=U.SIDEBAR, foreground="#CBD5E1",
+                           font=("Segoe UI Emoji", 14))
+        self.ic.pack(side="left", padx=(10, 6), pady=10)
+        box = tk.Frame(self, background=U.SIDEBAR)
+        box.pack(side="left", fill="x")
+        self.t = tk.Label(box, text=title, background=U.SIDEBAR, foreground="#E2E8F0", font=(U.FONT, 11, "bold"),
+                          anchor="w")
+        self.t.pack(anchor="w")
+        self.s = tk.Label(box, text=sub, background=U.SIDEBAR, foreground=U.SIDE_TXT, font=(U.FONT, 8), anchor="w")
+        self.s.pack(anchor="w")
+        self.active = False
+        for w in (self, self.ic, box, self.t, self.s):
+            w.bind("<Button-1>", lambda e: self.command())
+            w.bind("<Enter>", lambda e: self.paint(hover=True))
+            w.bind("<Leave>", lambda e: self.paint())
+
+    def paint(self, hover=False):
+        bg = U.SIDE_ACTIVE if (self.active or hover) else U.SIDEBAR
+        for w in (self, self.ic, self.t, self.s, self.t.master):
+            w.configure(background=bg)
+        self.bar.configure(background=U.ACCENT if self.active else bg)
+        self.t.configure(foreground="#FFFFFF" if self.active else "#E2E8F0")
+
+    def set_active(self, on):
+        self.active = on
+        self.paint()
+
+
+class MainApp:
+    def __init__(self, root):
+        self.root = root
+        self.settings = U.load_settings()
+        U.setup_style(root)
+        root.title("풍뎅이")
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        w, h = min(1280, sw - 80), min(860, sh - 100)
+        root.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(20, (sh - h) // 2 - 20)}")
+        root.minsize(1060, 700)
+        root.configure(background=U.BG)
+
+        side = tk.Frame(root, background=U.SIDEBAR, width=240)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        logo = tk.Frame(side, background=U.SIDEBAR)
+        logo.pack(fill="x", padx=20, pady=(24, 22))
+        tk.Label(logo, text="풍뎅이", background=U.SIDEBAR, foreground="#FFFFFF",
+                 font=(U.FONT, 18, "bold")).pack(anchor="w")
+        tk.Label(logo, text="취소표 · 오픈런 · 녹화", background=U.SIDEBAR, foreground=U.SIDE_TXT,
+                 font=(U.FONT, 9)).pack(anchor="w")
+        tk.Label(side, text="메뉴", background=U.SIDEBAR, foreground="#475569",
+                 font=(U.FONT, 8, "bold")).pack(anchor="w", padx=22, pady=(0, 6))
+        self.items = {}
+        for key, icon, title, sub in TABS:
+            it = SideItem(side, icon, title, sub, lambda k=key: self.show_tab(k))
+            it.pack(fill="x")
+            self.items[key] = it
+        tg = tk.Label(side, text="🔔  알림 설정 (텔레그램·디스코드)", background=U.SIDEBAR, foreground="#CBD5E1",
+                      font=(U.FONT, 9, "underline"), cursor="hand2")
+        tg.pack(side="bottom", anchor="w", padx=20, pady=(0, 16))
+        tg.bind("<Button-1>", lambda e: self.telegram())
+        tk.Label(side, text="돈이 드는 결제는 직접 눌러요. (교환권 0원 결제는 설정한 때만 자동)\n팝콘·네이버·CGV·메가박스는 텔레그램·디스코드로 알려요.",
+                 background=U.SIDEBAR, foreground="#475569", font=(U.FONT, 8), justify="left").pack(
+            side="bottom", anchor="w", padx=20, pady=(16, 8))
+
+        self.content = ttk.Frame(root, style="Bg.TFrame", padding=(28, 24))
+        self.content.pack(side="left", fill="both", expand=True)
+        self.pages = {}
+        self.current = None
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.show_tab(self.settings.get("last_tab", "popcon"))
+        root.after(600, self.first_run)
+        root.after(self.AUTOSAVE_MS, self.autosave)
+
+    def telegram(self, first_run=False):
+        from telegram_setup import TelegramDialog
+        TelegramDialog(self.root, first_run)
+
+    def first_run(self):
+        """텔레그램·디스코드가 둘 다 아직 연결되지 않았으면 처음 한 번만 설정 창을 띄운다 (배포용을 받은 사람)."""
+        import telegram_setup
+        if telegram_setup.is_set() or self.settings.get("tg_asked"):
+            return
+        self.settings["tg_asked"] = True
+        self.save()
+        self.telegram(first_run=True)
+
+    def save(self, force=False):
+        """설정 파일에 쓴다. 바뀐 게 없으면 쓰지 않는다 (자동 저장이 2초마다 불러도 파일을 계속 건드리지 않게).
+        비밀번호 암호문(_pw_enc)은 저장할 때마다 글자가 달라지므로 비교에서 뺀다."""
+        import json
+        snap = json.dumps({k: v for k, v in self.settings.items() if not k.endswith("_pw_enc")},
+                          ensure_ascii=False, sort_keys=True, default=str)
+        if not force and snap == getattr(self, "_saved_snap", None):
+            return
+        self._saved_snap = snap
+        U.save_settings(self.settings)
+
+    AUTOSAVE_MS = 2000
+
+    def collect(self):
+        """열어 본 탭마다 화면에 적힌 값을 설정에 모은다 (각 탭의 저장 함수 그대로)."""
+        for page in list(self.pages.values()):
+            fn = getattr(page, "save", None) or getattr(page, "save_form", None)
+            if fn is None:
+                continue
+            try:
+                fn()
+            except Exception:
+                pass        # 입력 중인 값이 아직 형식에 안 맞는 등: 다음 차례에 다시
+
+    def autosave(self):
+        """설정값 자동 저장: 2초마다 화면 값을 모아, 바뀌었으면 저장한다. 껐다 켜도 그대로 남는다."""
+        self.collect()
+        self.root.after(self.AUTOSAVE_MS, self.autosave)
+
+    def make(self, key):
+        if key == "popcon":
+            from tab_popcon import PopconTab as C
+        elif key == "naver":
+            from tab_naver import NaverTab as C
+        elif key == "cgv":
+            from tab_cgv import CgvTab as C
+        elif key == "mega":
+            from tab_mega import MegaTab as C
+        else:
+            from tab_rec import RecTab as C
+        return C(self.content, self)
+
+    def show_tab(self, key):
+        if key not in self.items:
+            key = "popcon"
+        if key not in self.pages:
+            try:
+                self.pages[key] = self.make(key)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                messagebox.showerror("풍뎅이", f"화면을 만들지 못했어요: {e}")
+                return
+        if self.current:
+            self.pages[self.current].pack_forget()
+        self.pages[key].pack(fill="both", expand=True)
+        for k, it in self.items.items():
+            it.set_active(k == key)
+        self.current = key
+        self.settings["last_tab"] = key
+        self.save()
+
+    def close(self):
+        self.collect()          # 끄기 직전에 화면에 적힌 값도 저장
+        for p in self.pages.values():
+            try:
+                p.shutdown()
+            except Exception:
+                pass
+        self.save(force=True)
+        self.root.destroy()
+        os._exit(0)
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--run-cgv":
+        from tab_cgv import run_cgv_child
+        run_cgv_child(sys.argv[2])
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # 고해상도 화면에서 흐리지 않게
+    except Exception:
+        pass
+    ctypes.windll.kernel32.CreateMutexW(None, False, "YemaeDoumiSingleton")
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        ctypes.windll.user32.MessageBoxW(0, "풍뎅이가 이미 실행 중이에요.", "풍뎅이", 0x30)
+        return
+    root = tk.Tk()
+
+    def on_error(*exc):         # 버튼을 눌렀는데 오류가 나면 조용히 넘어가지 않고 알려 준다
+        import datetime
+        import traceback
+        text = "".join(traceback.format_exception(*exc))
+        try:
+            with open(U.APP_DIR / "오류기록.log", "a", encoding="utf-8") as f:
+                f.write(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}]\n{text}\n")
+        except OSError:
+            pass
+        messagebox.showerror("풍뎅이", f"오류가 났어요: {exc[1]}\n\n오류기록.log에 저장했어요.")
+    root.report_callback_exception = on_error
+    MainApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
