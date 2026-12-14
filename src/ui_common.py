@@ -22,9 +22,9 @@ CARD = "#FFFFFF"        # 카드
 WELL = "#F8F2EA"        # 카드 안 오목한 칸 (기록창 등)
 BORDER = "#D9CBB9"      # 카드 테두리
 LINE = "#E8DDCF"        # 카드 안 얇은 구분선
-TEXT = "#2B231C"        # 글자 (에스프레소)
-SUB = "#665749"         # 설명 글자
-MUTED = "#978778"       # 더 흐린 글자
+TEXT = "#17120E"        # 글자 (에스프레소)
+SUB = "#3A2F27"         # 설명 글자
+MUTED = "#6B5D51"       # 더 흐린 글자
 ACCENT = "#84633F"      # 주 버튼·선택 (구운 캐러멜)
 ACCENT_HOVER = "#957250"
 ACCENT_SOFT = "#F0E3D2"  # 연한 캐러멜 바탕 (칩·진행 중 표시)
@@ -34,20 +34,20 @@ BLUSH = "#F0AFBB"       # 볼터치 핑크 (포인트로 조금만)
 BLUSH_SOFT = "#FCEDEF"
 SIDEBAR = "#2B231C"     # 왼쪽 메뉴 (진한 에스프레소)
 SIDE_TITLE = "#F6EEE4"
-SIDE_TXT = "#A8998B"
-SIDE_DIM = "#7D6E61"
+SIDE_TXT = "#D6CABD"
+SIDE_DIM = "#B3A596"
 SIDE_ACTIVE = "#43372C"
 SIDE_HOVER = "#362C23"
 SIDE_LINE = "#3A3027"
-OK = "#3C8556"
+OK = "#2C6E43"
 OK_SOFT = "#E8F2EA"
-WARN = "#A8691A"
+WARN = "#8A5410"
 WARN_SOFT = "#FBF0DD"
-ERR = "#BF4038"
+ERR = "#A8322B"
 ERR_SOFT = "#FBE9E6"
 SAT = "#4F6EA3"         # 달력 토요일 (일요일은 ERR)
 LOG_BG = WELL
-LOG_FG = "#3B3028"
+LOG_FG = "#17120E"
 
 FONT = "맑은 고딕"       # 본문 글꼴 (Pretendard가 있으면 그것)
 FONT_MED = None         # 중간 굵기 글꼴 이름 (없으면 FONT)
@@ -259,7 +259,11 @@ def setup_style(root):
                  font=(NUM_FONT, 24) if NUM_FONT else font(24, "semibold"))
     st.configure("TButton", padding=(10, 4, 10, 5))
     st.configure("Accent.TButton", font=font(10, "semibold"), padding=(10, 4, 10, 5))
-    st.map("Accent.TButton", foreground=[("pressed", "#EFE4D6"), ("disabled", "#FFFFFF")])
+    st.map("Accent.TButton", foreground=[("pressed", "#EFE4D6"), ("disabled", "#4A3B2E")])
+    st.map("TButton", foreground=[("disabled", MUTED), ("pressed", SUB), ("active", TEXT)])
+    for name in ("TEntry", "TCombobox", "TSpinbox"):
+        st.configure(name, foreground=TEXT)
+        st.map(name, foreground=[("disabled", MUTED), ("pressed", TEXT), ("active", TEXT)])
     return st
 
 
