@@ -738,6 +738,8 @@ def page_next_close(o, st):
     return lo, hi
 
 
+SLOTS_PER_DAY = 22   # 하루 타임 수 (10:30~21:00, 30분마다. 실제 시간 목록 22칸)
+SALE_DAYS = 8        # 예약 받는 날 수 (12/18~12/25)
 SLOT_CAP = 45        # 한 타임 정원 (12/14 22:43 실제 시간 목록: 22타임 모두 unitStock 45)
 
 
@@ -762,7 +764,7 @@ def page_pattern(now=None):
         while b + st["hi"] * 60 < now:
             b += 4 * 3600
         lines.append(f"다음  {hm(b + st['lo'] * 60)}~{hm(b + st['hi'] * 60)}쯤 닫힐 듯")
-    lines.append(f"정원  한 타임 {SLOT_CAP}명")
+    lines.append(f"정원  한 타임 {SLOT_CAP}명 · 하루 {SLOT_CAP * SLOTS_PER_DAY:,}명({SLOTS_PER_DAY}타임) · {SALE_DAYS}일 총 {SLOT_CAP * SLOTS_PER_DAY * SALE_DAYS:,}명")
     return f"📅 예약 페이지 패턴 (열림 {st['on']}번·닫힘 {st['n']}번 기록)", "\n".join(lines)
 
 
