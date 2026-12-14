@@ -1,6 +1,6 @@
 {
- "version": "2026-12-14 23:10 70b098e",
- "commit": "4a6a3fa564d60b3428400a6b5c4ecf6cc823f469",
+ "version": "2026-12-14 23:52 ca5c6c3",
+ "commit": "a62f04daf357e80ece6f22cb57ccd9ca81525d84",
  "files": {
   "icon.ico": "12d74aba7d35b1da9318d36c3f6b5731a32bcaf9c81c6d3f1161a5fd0b1d086f",
   "src/app_main.py": "7a04cb9cd4f348923696bdd5e11b9f8b706079e04d14a70c69a23870c968432a",
@@ -13,7 +13,7 @@
   "src/mega_core.py": "425b35afddedeecacbb64effc310ebd42b868f7b9aa16c78a95d44b57ab9b14e",
   "src/mega_seats.json": "1ad52082f24ec7f1aaaa422fbf99e4142b53888b93e26790ccb8dd1d7a20a66e",
   "src/mega_theaters.json": "3078fc9c8e3fbec0cb56808d594341000aa8c68e8beb2a8ee6372acb59764f00",
-  "src/naver_core.py": "7e226f9efeaaa6b7f74e96bddc0e8c451b79cb8d69621ffcb438a1442268f7ed",
+  "src/naver_core.py": "7fd01ecc0e57513b1f5b37f52aa44c08169bb871b88c8a845bda666ab2a6e4e5",
   "src/naver_pick.py": "fc626cb662d70e056948f4edc4aabe7ddb437aa188a84f88bd3583fc130a8279",
   "src/popcon_core.py": "aaf03252a51fc41d4711cadd15b4beb941c8ec54ee8c4596c48ab53f692168e8",
   "src/self_update.py": "906c107f3fe6ab0e7b3b0b4b21c6c19ae9ac0a93c70e3e83705ff2a38960173d",
