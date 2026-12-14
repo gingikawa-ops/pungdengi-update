@@ -789,6 +789,32 @@ FIRE_JS = r"""async (a) => {
       const hd = ['age', 'x-cache', 'cache-control', 'via', 'cf-cache-status'].map(k => r.headers.get(k) ? k + '=' + r.headers.get(k) : '').filter(Boolean).join(' ');
       return {status: r.status, j: j || {}, hd}; } finally { clearTimeout(tm); } };
   const hhmm = h => String(h.unitStartTime || '').slice(11, 16);
+  // 38차 한꺼번에 보내기: 시간 번호를 미리 받아 둔 시간들(a.salvo)에 시간 목록을 기다리지 않고 동시에 보낸다.
+  // 12/15 00:26 실제: 달력엔 '남은 1'인데 시간 목록은 0.74초 동안 '없음' → 어느 시간인지 몰라 못 보냄. 빈 시간 하나만 예약되고 나머지는 '마감'.
+  if (a.salvo && a.salvo.length) {
+    out.salvo = a.salvo.length; out.sent_ms = 0;
+    const rs = await Promise.all(a.salvo.map(async s => {
+      const body = JSON.parse(JSON.stringify(a.submit.body)), inp = body.variables.input;
+      const tp = (inp.priceTypeJson && inp.priceTypeJson[0]) || {}, hp = s.price || {}, np = {};
+      for (const k of Object.keys(tp)) np[k] = (k in hp) ? hp[k] : tp[k];
+      np.bookingCount = 1; np.slotId = s.slotId;
+      inp.priceTypeJson = [np]; inp.slotId = s.slotId;
+      const mm = parseInt(s.time.slice(0, 2), 10) * 60 + parseInt(s.time.slice(3, 5), 10);
+      inp.startMinute = mm; inp.endMinute = mm; inp.startDate = s.date; inp.endDate = s.date;
+      inp.startDateTime = s.iso; inp.endDateTime = s.iso;
+      const ts = performance.now();
+      try { const sr = await post(a.submit, body, 2500);
+        const errs = (sr.j.errors || []).map(e => String((e.extensions && e.extensions.code) || e.message || '?').slice(0, 60));
+        const id = ((sr.j.data || {}).submitBooking || {}).bookingId || null;
+        return {date: s.date, time: s.time, ms: Math.round(performance.now() - ts), bookingId: id, code: id ? 'OK' : (errs[0] || String(sr.status))}; }
+      catch (e) { return {date: s.date, time: s.time, ms: Math.round(performance.now() - ts), bookingId: null, code: 'ERR ' + String(e).slice(0, 40)}; } }));
+    const ok = rs.filter(x => x.bookingId), first = ok[0] || rs[0];
+    out.tried = rs; out.booked = ok; out.bookingId = ok.length ? ok[0].bookingId : null;
+    out.slot = {date: first.date, time: first.time}; out.status = 200;
+    out.errors = Array.from(new Set(rs.filter(x => !x.bookingId).map(x => x.code)));
+    out.ms = Math.max.apply(null, rs.map(x => x.ms)); out.hourly_ms = 0;
+    return out;
+  }
   // 날짜별 시간 목록을 한꺼번에 받는다 (날짜가 여럿이어도 한 번 걸리는 시간).
   // 12/14 23:45 실제(12/20 21:00): 달력엔 빈자리가 떴는데 시간 목록은 그 순간 '빈 시간 없음', 0.37초 뒤 화면엔 보였다
   // → 원하는 빈 시간이 안 보이면 포기하지 않고 a.retry_ms 동안 바로바로 다시 받는다.
@@ -842,6 +868,23 @@ FIRE_JS = r"""async (a) => {
   }
   out.total_ms = Math.round(performance.now() - T0);
   return out;
+}"""
+FIRE_SALVO = True                   # 한꺼번에 보내기 (12/15 00:35 가원 님 결정: 계정이 막힐 수 있다는 것을 알고 선택)
+FIRE_SALVO_MAX = 30                 # 한 신호에 동시에 보내는 요청 수 한도
+SLOT_WARM_SEC = 60                  # 시간 번호(slotId)와 그때 빈 시간을 이만큼마다 다시 받아 둔다
+WARM_JS = r"""async (a) => {
+  const res = {};
+  await Promise.all(a.dates.map(async (d, i) => {
+    const hb = JSON.parse(JSON.stringify(a.hourly.body)), sp = hb.variables.scheduleParams;
+    sp.startDateTime = d + 'T00:00:00+09:00'; sp.endDateTime = d + 'T00:00:00+09:00';
+    const c = new AbortController(), tm = setTimeout(() => c.abort(), 4000);
+    try { const r = await fetch(a.hourly.url + (a.hourly.url.includes('?') ? '&' : '?') + '_=' + Date.now() + i, {method: 'POST', headers: a.hourly.headers, body: JSON.stringify(hb), credentials: 'include', signal: c.signal});
+      const j = await r.json(), bs = ((j.data || {}).schedule || {}).bizItemSchedule, hs = (bs && bs.hourly) || [];
+      res[d] = hs.filter(h => h.slotId && h.unitStartTime).map(h => ({t: String(h.unitStartTime).slice(11, 16), slotId: h.slotId,
+        iso: String(h.unitStartDateTime || '').replace(/(\.\d+)?Z$/, '.000Z'), price: (h.prices && h.prices[0]) || {},
+        free: (h.isSaleDay !== false && h.isUnitSaleDay !== false) ? Math.max(0, (h.unitStock || 0) - (h.unitBookingCount || 0)) : 0}));
+    } catch (e) {} finally { clearTimeout(tm); } }));
+  return res;
 }"""
 CLOSED_TELL_SEC = 20                  # 이만큼 넘게 막혀 있어야 '닫혔어요' 알림 (잠깐 깜빡인 것은 알리지 않음)
 TICKET_RE = re.compile(r"대기열\s*입장\s*정보가\s*유효하지|순번을\s*다시\s*받아\s*주세요")
@@ -4358,6 +4401,10 @@ class Worker(threading.Thread):
                     # 가벼운 새로고침 데이터에서 원하는 날짜의 남은 수가 늘었으면(새 빈자리) 화면의 시간 목록은 묵은 것이라
                     # 거기서 찾지 않고 바로 아래에서 전체 새로고침한다 (예전: 묵은 화면을 0.2~2초 보고 나서 전체 새로고침)
                     seen_left = self.open_left(sched, cfg)
+                    if (FIRE_SALVO and not open_mode and time.time() - getattr(self, "slot_cache_at", 0) > SLOT_WARM_SEC
+                            and time.time() - getattr(self, "slot_warm_try", 0) > 5 and self.fire_ready(page)):
+                        self.slot_warm_try = time.time()
+                        asyncio.ensure_future(self.fire_warm(name, page, cfg))
                     fresh = [k for k, v in seen_left.items() if v > forced_left.get(k, 0)] if only else []
                     # 단, 화면 안 일정 다시 부르기(Apollo)였으면 화면이 이미 새 데이터라 그 자리에서 바로 찾는다 ('2번', 12/14)
                     # 35차: 새 빈자리 신호 → 화면에서 찾는 것과 함께, 그 날짜의 시간 번호를 받아 예약 요청을 바로 보낸다 (틀이 있을 때)
@@ -5380,9 +5427,22 @@ class Worker(threading.Thread):
         days = [x for _, x in sorted(days, key=lambda z: z[0])]
         if not days:
             return None
+        # 38차 한꺼번에 보내기 (취소표 잡기에서만): 미리 받아 둔 시간 번호가 그 날짜들에 다 있으면, 지난번 받았을 때 '빈자리 없던'
+        # 원하는 시간 전부에 동시에 보낸다. (그때 이미 비어 있던 시간은 뺀다: 여러 개가 한꺼번에 예약되지 않게 + 눌러도 마감인 자리)
+        salvo, cache = [], getattr(self, "slot_cache", {})
+        if FIRE_SALVO and retry_ms > 0 and time.time() - getattr(self, "slot_cache_at", 0) < SLOT_WARM_SEC * 3:
+            for day in days:
+                c = cache.get(day["date"])
+                if not c:
+                    salvo = []
+                    break
+                ts = sorted(c) if "*" in day["times"] else [t for t in day["times"] if t in c]
+                salvo += [{"date": day["date"], "time": t, "slotId": c[t]["slotId"], "iso": c[t]["iso"], "price": c[t]["price"]}
+                          for t in ts if t not in day["skip"] and not c[t].get("free")]
+            salvo = salvo[:FIRE_SALVO_MAX]
         t0 = time.time()
         try:
-            r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"], "tries": FIRE_TRIES, "retry_ms": retry_ms}), 8)
+            r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"], "tries": FIRE_TRIES, "retry_ms": retry_ms, "salvo": salvo}), 8)
         except Exception as e:
             r = {"err": f"{e.__class__.__name__}: {str(e)[:80]}", "steps": []}
         r = r or {}
@@ -5394,12 +5454,24 @@ class Worker(threading.Thread):
         lab = lambda x: f"{int(x['date'][5:7])}/{int(x['date'][8:10])} {site_of(x['time'])}"
         r["closed"] = [lab(x) for x in (r.get("tried") or []) if x.get("code") == "RT47"]
         for lbl in r["closed"]:                      # '마감'이 확인된 시간은 화면 쪽도 잠깐 건너뛴다
-            if hasattr(self, "bad_slots"):
+            # (한꺼번에 보낸 것은 적지 않는다: 그 날짜에 곧 다시 나오는 취소표에 또 보낼 수 있게. 화면이 고른 시간만 건너뜀)
+            if hasattr(self, "bad_slots") and not r.get("salvo"):
                 self.bad_slots[lbl] = max(self.bad_slots.get(lbl, 0), time.time() + CLOSED_SKIP_SEC)
-        if len(r.get("tried") or []) > 1:
+        if r.get("salvo"):
+            from collections import Counter
+            cnt = Counter(x.get("code") for x in r.get("tried") or [])
+            self.log(f"{name}: ⚡ (바로 보내기) 한꺼번에 {r['salvo']}개 보냄 → " + ", ".join(f"{k} {v}개" for k, v in cnt.items())
+                     + f" (가장 늦은 응답 {r.get('ms')}ms)")
+            if len(r.get("booked") or []) > 1:
+                more = ", ".join(lab(x) for x in r["booked"])
+                self.log(f"{name}: ⚠ 한꺼번에 보내기로 {len(r['booked'])}개가 예약됐어요: {more}. 필요 없는 것은 네이버 예약 내역에서 취소하세요.")
+                telegram_bg(f"⚠ 한꺼번에 {len(r['booked'])}개가 예약됐어요: {more}. 필요 없는 것은 취소하세요.", self.log)
+            # 다음 확인 때 시간 번호·빈 시간을 다시 받는다 (그 사이 신호가 또 오면 지금 것으로 한꺼번에 보냄)
+            self.slot_cache_at, self.slot_warm_try = time.time() - SLOT_WARM_SEC - 1, 0
+        elif len(r.get("tried") or []) > 1:
             self.log(f"{name}: ⚡ (바로 보내기) 차례로 보냄: " + " → ".join(f"{lab(x)} {x.get('code')} {x.get('ms')}ms" for x in r["tried"]))
         what = ("✅ 예약됨 (번호 " + str(r.get("bookingId")) + ")" if r.get("bookingId") else
-                "마감(RT47) — 다른 사람이 먼저" if "RT47" in codes else
+                "마감(RT47) — 다른 사람이 먼저" if codes and all(c == "RT47" for c in codes) else
                 f"안 됨 ({', '.join(codes) or r.get('err') or '응답 모양이 다름'}, 상태 {r.get('status')})" if sl else
                 "보낼 시간을 못 찾음 (" + "; ".join(r.get("steps") or []) [:200] + (r.get("err") or "") + ")")
         self.log(f"{name}: ⚡ (바로 보내기) {r.get('label') or ', '.join(x['date'] for x in days)} → {what} · "
@@ -5407,6 +5479,12 @@ class Worker(threading.Thread):
                  + (f" (다시 받기 {r.get('rounds')}번, {r.get('found_ms')}ms)" if (r.get('rounds') or 1) > 1 else "")
                  + (f" · 시간 목록 응답들: {', '.join(r.get('trace') or [])}" if not sl else "")
                  + (f", 요청 보냄 +{r.get('sent_ms')}ms, 응답 {r.get('ms')}ms" if sl else ""))
+        if r.get("salvo") and not r.get("bookingId") and codes and all(c == "RT47" for c in codes):
+            told = self.__dict__.setdefault("fire_gone_told", {})
+            key = ",".join(x["date"][5:] for x in days)
+            if time.time() - told.get(key, 0) > 60:
+                told[key] = time.time()
+                telegram_bg(f"❌ {key.replace('-', '/')} 빈자리에 요청 {r['salvo']}개를 한꺼번에 보냈지만 모두 마감이었어요 (다른 사람이 먼저). 계속 살펴요.", self.log)
         if not sl and not r.get("err") and retry_ms > 0:
             # 12/15 00:26: 빈자리가 보였다 사라졌는데 아무 소식이 없었다 → 한 줄 알림 (날짜마다 1분에 한 번)
             told = self.__dict__.setdefault("fire_gone_told", {})
@@ -5414,7 +5492,7 @@ class Worker(threading.Thread):
             if time.time() - told.get(key, 0) > 60:
                 told[key] = time.time()
                 telegram_bg(f"👀 {key.replace('-', '/')} 빈자리가 잠깐 보였는데 시간 목록에 뜨기 전에 사라졌어요 (다른 사람이 먼저). 계속 살펴요.", self.log)
-        if sl and not r.get("bookingId") and "RT47" not in codes:
+        if sl and not r.get("bookingId") and any(c != "RT47" for c in codes):
             self.fire_fails = getattr(self, "fire_fails", 0) + 1
             if self.fire_fails >= FIRE_FAIL_MAX:
                 self.fire_off = True
@@ -5422,6 +5500,29 @@ class Worker(threading.Thread):
         elif sl:
             self.fire_fails = 0
         return r
+
+    async def fire_warm(self, name, page, cfg):
+        """원하는 날짜들의 시간 번호(slotId)와 지금 빈 시간을 창 안에서 받아 둔다 (한꺼번에 보내기용)."""
+        tpl = self.fire_ready(page)
+        if not tpl:
+            return
+        today, dates = datetime.date.today(), []
+        for m, d in (cfg.get("days") or [])[:10]:
+            m = m or today.month
+            dates.append(f"{today.year + (1 if m < today.month else 0):04d}-{int(m):02d}-{int(d):02d}")
+        try:
+            res = await asyncio.wait_for(page.evaluate(WARM_JS, {"hourly": tpl["hourly"], "dates": dates}), 6)
+        except Exception:
+            self.slot_cache_at = time.time() - SLOT_WARM_SEC + 5      # 화면이 넘어가는 중 등 → 5초 뒤 다시
+            return
+        cache = {d: {x["t"]: x for x in rows} for d, rows in (res or {}).items() if rows}
+        if not cache:
+            return
+        first = not getattr(self, "slot_cache", None)
+        self.slot_cache, self.slot_cache_at = cache, time.time()
+        if first:
+            self.log(f"{name}: (바로 보내기) 시간 번호를 미리 받아 뒀어요 ({len(cache)}일, {sum(len(v) for v in cache.values())}타임) → "
+                     f"빈자리 신호가 오면 원하는 시간 전부에 한꺼번에 보내요.")
 
     async def fire_open(self, name, page, cfg):
         """오픈런용 바로 보내기: 원하는 날짜 전부를 대상으로, 마지막 버튼 차례(self.submitted)를 쥐고 보낸다 → 다른 창이 그 사이

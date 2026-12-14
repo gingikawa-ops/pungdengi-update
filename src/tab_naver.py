@@ -80,6 +80,9 @@ class NaverTab(ttk.Frame):
         self.want_times = tk.StringVar(value=s.get("naver_want_times", core.DEFAULT_TIMES))
         # 12/14: 취소표 간격 기본 0.5초 (예전 기본 5가 저장돼 있어도 0.5로)
         cs0 = str(s.get("naver_catch_sec") or "0.5").strip()
+        # 12/15 가원 님: 한꺼번에 보내기는 체크박스로 껐다 켤 수 있게 (네이버가 막는 낌새가 보이면 바로 끄려고). 처음엔 켬
+        self.salvo = tk.BooleanVar(value=s.get("naver_salvo", True) is not False)
+        core.FIRE_SALVO = bool(self.salvo.get())
         self.catch_sec = tk.StringVar(value="0.5" if cs0 in ("5", "5.0") else cs0)
         U.field(g, 0, "예약 페이지", self.url, width=46)
         # 오픈 날짜: 달력에서 고르기 (12/14 가원 님)
@@ -145,6 +148,7 @@ class NaverTab(ttk.Frame):
         ttk.Spinbox(row, textvariable=self.catch_sec, from_=core.CATCH_MIN_SEC, to=600, increment=0.5,
                     width=5).pack(side="left", padx=4)
         ttk.Label(row, text="초마다", style="CardSub.TLabel").pack(side="left")
+        ttk.Checkbutton(r, text="한꺼번에 보내기", variable=self.salvo, command=self.set_salvo).pack(anchor="w", pady=(2, 0))
         for b in (self.btn_catch_login, self.btn_catch, self.btn_stop):
             b.pack(fill="x", pady=3)
         self.catch_hint = ttk.Label(r, text="", style="CardSub.TLabel", wraplength=220, justify="left")
@@ -498,9 +502,16 @@ class NaverTab(ttk.Frame):
             self.worker = core.Worker(self)
             self.worker.start()
 
+    def set_salvo(self):
+        """한꺼번에 보내기 켬/끔. 살피는 중에도 바로 바뀐다 (끄면 '몇 시인지 묻고 보내기'로)."""
+        core.FIRE_SALVO = bool(self.salvo.get())
+        self.save()
+        self.log.add("한꺼번에 보내기를 " + ("켰어요 → 빈자리 신호가 오면 원하는 시간 전부에 동시에 보내요." if core.FIRE_SALVO
+                                  else "껐어요 → 몇 시가 비었는지 물어본 뒤 그 시간에만 보내요."))
+
     def save(self):
         self.app.settings.update(naver_url=core.clean_url(self.url.get()), naver_catch_sec=self.catch_sec.get().strip(), naver_date=self.date.get(),
-                                 naver_open_time=self.open_t.get().strip(), naver_auto=True,
+                                 naver_open_time=self.open_t.get().strip(), naver_auto=True, naver_salvo=bool(self.salvo.get()),
                                  naver_want_day=self.want_day.get(), naver_want_times=self.want_times.get(),
                                  naver_avail=self.avail.get(), naver_day_times=dict(self.day_times), naver_dt_v2=True,
                                  naver_submit=True)
