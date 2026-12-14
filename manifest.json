@@ -1,0 +1,29 @@
+{
+ "version": "2026-12-14 21:20 33cc2c7",
+ "commit": "7d8a18d2f437176a91af53f8269c6ec69735aff1",
+ "files": {
+  "icon.ico": "12d74aba7d35b1da9318d36c3f6b5731a32bcaf9c81c6d3f1161a5fd0b1d086f",
+  "src/app_main.py": "9d3ceacd4bd82e6d2485581ff485cc08a1c23611c18aac6cb4892dd85ba4845d",
+  "src/cgv_gui.py": "d2a2a20a7e68c3a8d9b753f3b33aca74ed7866bed626492ed1a8c0e2062c7bf6",
+  "src/cgv_seats.json": "6efddbfaaeaf5e2a9626357f1fdb644fca8347cddb356efad77e72c6fa19fb44",
+  "src/cgv_theaters.json": "0cab62597bf6b6855d0cc38189b7b6dffbc5c40422ba8f08de5648c24e75af16",
+  "src/cgv_watch.py": "45e2d01c0db3a6c201a1743b501c8fce9ec3e802cc6f91b1a09165c765864b45",
+  "src/chrome_rec_core.py": "8380073153db4acaa11c2752c6f2ddad9340f6f6000a798102c899a3ddadab9a",
+  "src/job_detail.py": "003c109fc818b497f1b36df8f6ae947494114c1f1e0ca4509a462f976c11aee5",
+  "src/mega_core.py": "425b35afddedeecacbb64effc310ebd42b868f7b9aa16c78a95d44b57ab9b14e",
+  "src/mega_seats.json": "1ad52082f24ec7f1aaaa422fbf99e4142b53888b93e26790ccb8dd1d7a20a66e",
+  "src/mega_theaters.json": "3078fc9c8e3fbec0cb56808d594341000aa8c68e8beb2a8ee6372acb59764f00",
+  "src/naver_core.py": "ffb607fe0851f17cafaddccb844e11791140bf414517faa9e63a65a58452b7a6",
+  "src/naver_pick.py": "4d04a126420f40605021a2c37be61e31abcd6b99f43fc1d29cddcba6f5e2f140",
+  "src/popcon_core.py": "aaf03252a51fc41d4711cadd15b4beb941c8ec54ee8c4596c48ab53f692168e8",
+  "src/snap.py": "8b749b95f4affef0b3f1f1c2e41ca94ec1d7ecd5e59d33ef2dc6cd2f97868ccc",
+  "src/tab_cgv.py": "b3a50266cb76787b14a3df9ae7e24658000b540d3543c193b2acabac29575d90",
+  "src/tab_mega.py": "de3e3d5bd1018a5446e4a587d4224dd9c93948f650f6efd0af993336cbabd429",
+  "src/tab_naver.py": "09cd9f0faeed9c7e1ebd180a665ae5e1138ef434360b8eaf871e646230d57368",
+  "src/tab_popcon.py": "9858cb3dde1e618921028fa785c874c30b936412a2fef09eeaa82de4db7738af",
+  "src/tab_rec.py": "0e95917925b4660f8114fd013cb32ad416d7749d969f7271278faab34615a10a",
+  "src/telegram_setup.py": "67475b580cbd6f9ad2cb87d175724c801d4b99fe18dcee30fa3a63000d1192f9",
+  "src/tg_send.py": "6d0687a1d77e6e5550a825339d321d677404e9ba6a2780c7819e01a0dddb052a",
+  "src/ui_common.py": "3e0f75ffabff4abb7656db1c97a13c165004d013f8c534d27ce3d847a03fa033"
+ }
+}
