@@ -7,7 +7,7 @@ import ui_common as U
 
 WEEK = "월화수목금토일"
 ON_BG, ON_FG = U.ACCENT, "#FFFFFF"
-OFF_BG, OFF_FG = "#F1F3F8", U.TEXT
+OFF_BG, OFF_FG = U.ACCENT_SOFT, U.TEXT
 CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 
 

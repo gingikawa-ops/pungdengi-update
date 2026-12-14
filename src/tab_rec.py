@@ -39,8 +39,10 @@ class RecTab(ttk.Frame):
 
         live = U.Card(self, "마우스 아래 (실시간)", "크롬에서 마우스를 올린 요소의 정보와 자동화 코드가 바로 보여요.").pack(
             fill="x", pady=(12, 0))
-        self.live = tk.Text(live, height=7, font=("Consolas", 10), wrap="word", relief="flat", bd=0,
-                            background="#F8FAFC", foreground=U.TEXT, padx=10, pady=8)
+        well = U.Well(live)
+        well.pack(fill="x")
+        self.live = tk.Text(well.inner, height=7, font=("Consolas", 10), wrap="word", relief="flat", bd=0,
+                            background=U.WELL, foreground=U.TEXT, padx=8, pady=4, highlightthickness=0)
         self.live.pack(fill="x")
         ttk.Button(live, text="코드 복사", command=self.copy_code).pack(anchor="w", pady=(8, 0))
 

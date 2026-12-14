@@ -316,7 +316,7 @@ class NaverTab(ttk.Frame):
             sel = k == self.dt_sel
             mark = (P.CIRCLED[n] if n < len(P.CIRCLED) else str(n + 1)) + " " if n is not None else ""
             c.configure(text=mark + label,
-                        background=P.ON_BG if sel else ("#DCE3FA" if n is not None else P.OFF_BG),
+                        background=P.ON_BG if sel else (U.ACCENT_MID if n is not None else P.OFF_BG),
                         foreground=P.ON_FG if sel else P.OFF_FG)
         if hasattr(self, "dt_hint"):
             self.dt_hint.configure(text=(
@@ -429,14 +429,14 @@ class NaverTab(ttk.Frame):
         top.title("오픈 날짜")
         top.transient(self.winfo_toplevel())
         top.resizable(False, False)
-        top.configure(background="#FFFFFF")
+        top.configure(background=U.CARD)
         b = self.date_btn
         top.geometry(f"+{b.winfo_rootx()}+{b.winfo_rooty() + b.winfo_height() + 4}")
         month = [cur.replace(day=1)]
-        head = tk.Frame(top, background="#FFFFFF")
+        head = tk.Frame(top, background=U.CARD)
         head.pack(fill="x", padx=10, pady=(10, 4))
-        title = tk.Label(head, background="#FFFFFF", foreground=U.TEXT, font=(U.FONT, 11, "bold"))
-        grid = tk.Frame(top, background="#FFFFFF")
+        title = tk.Label(head, background=U.CARD, foreground=U.TEXT, font=U.font(11, "semibold"))
+        grid = tk.Frame(top, background=U.CARD)
         grid.pack(padx=10, pady=(0, 10))
 
         def shift(n):
@@ -454,22 +454,24 @@ class NaverTab(ttk.Frame):
             m0 = month[0]
             title.configure(text=f"{m0.year}년 {m0.month}월")
             for i, wd in enumerate("일월화수목금토"):
-                tk.Label(grid, text=wd, width=4, background="#FFFFFF",
-                         foreground="#D04040" if i == 0 else ("#3060C0" if i == 6 else U.SUB)).grid(row=0, column=i, pady=(0, 2))
+                tk.Label(grid, text=wd, width=4, background=U.CARD,
+                         foreground=U.ERR if i == 0 else (U.SAT if i == 6 else U.SUB)).grid(row=0, column=i, pady=(0, 2))
             d = m0 - datetime.timedelta(days=(m0.weekday() + 1) % 7)       # 그 주 일요일부터
             today = datetime.date.today()
             for r in range(1, 7):
                 for c in range(7):
                     sel, inmon = d == cur, d.month == m0.month
                     lab = tk.Label(grid, text=str(d.day), width=4, pady=4, cursor="hand2",
-                                   background=P.ON_BG if sel else ("#EEF2FC" if d == today else "#FFFFFF"),
-                                   foreground=P.ON_FG if sel else (U.TEXT if inmon else "#B8BCC8"))
+                                   background=P.ON_BG if sel else (U.ACCENT_SOFT if d == today else U.CARD),
+                                   foreground=P.ON_FG if sel else (U.TEXT if inmon else U.MUTED))
                     lab.grid(row=r, column=c, padx=1, pady=1)
                     lab.bind("<Button-1>", lambda e, d=d: choose(d))
                     d += datetime.timedelta(days=1)
-        tk.Button(head, text="◀", relief="flat", background="#FFFFFF", command=lambda: shift(-1)).pack(side="left")
+        tk.Button(head, text="◀", relief="flat", background=U.CARD, foreground=U.SUB, activebackground=U.ACCENT_SOFT,
+                  bd=0, cursor="hand2", command=lambda: shift(-1)).pack(side="left")
         title.pack(side="left", expand=True)
-        tk.Button(head, text="▶", relief="flat", background="#FFFFFF", command=lambda: shift(1)).pack(side="right")
+        tk.Button(head, text="▶", relief="flat", background=U.CARD, foreground=U.SUB, activebackground=U.ACCENT_SOFT,
+                  bd=0, cursor="hand2", command=lambda: shift(1)).pack(side="right")
         draw()
         top.bind("<Escape>", lambda e: top.destroy())
         top.focus_set()

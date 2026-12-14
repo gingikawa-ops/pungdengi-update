@@ -1,5 +1,6 @@
 """풍뎅이 공통 디자인: 색, 글꼴, 카드, 로그창, 입력칸 도우미."""
 import json
+import math
 import os
 import sys
 import tkinter as tk
@@ -13,33 +14,90 @@ SHARE = APP_DIR / "공유설정"          # 다른 컴퓨터와 나누는 설정
 PRIVATE = {"phone", "login_id", "login_pw", "login_pw_enc", "save_login", "last_tab", "tg_asked"}    # 이 PC에만 두는 값
 DESKTOP = Path(os.path.expanduser("~")) / "Desktop"
 
-# ---- 색 (밝은 테마, 인디고 포인트) ----
-BG = "#F4F6FB"          # 내용 배경
-CARD = "#FFFFFF"
-BORDER = "#E4E7EE"
-TEXT = "#111827"
-SUB = "#6B7280"
-ACCENT = "#5B5BD6"
-SIDEBAR = "#0F172A"
-SIDE_TXT = "#94A3B8"
-SIDE_ACTIVE = "#1E293B"
-OK = "#16A34A"
-WARN = "#D97706"
-ERR = "#DC2626"
-LOG_BG = "#0B1220"
-LOG_FG = "#D6DEEB"
+# ---- 색: 풍뎅이 테마 (크림 바탕 · 구운 캐러멜 브라운 · 볼터치 핑크) ----
+# 2026-12-14 깅이 님: 치이카와의 풍뎅이처럼 따뜻한 브라운·크림·연분홍을, 고급스럽고 오래 써도 질리지 않게.
+# 색은 여기서만 정한다. 화면 코드에는 색 글자를 직접 쓰지 말고 이 이름을 쓴다.
+BG = "#FAF7F2"          # 내용 배경 (따뜻한 크림)
+CARD = "#FFFFFF"        # 카드
+WELL = "#FBF8F4"        # 카드 안 오목한 칸 (기록창 등)
+BORDER = "#ECE4DA"      # 카드 테두리
+LINE = "#F2ECE4"        # 카드 안 얇은 구분선
+TEXT = "#2B231C"        # 글자 (에스프레소)
+SUB = "#7A6B5E"         # 설명 글자
+MUTED = "#AB9D90"       # 더 흐린 글자
+ACCENT = "#84633F"      # 주 버튼·선택 (구운 캐러멜)
+ACCENT_HOVER = "#957250"
+ACCENT_SOFT = "#F6EFE6"  # 연한 캐러멜 바탕 (칩·진행 중 표시)
+ACCENT_MID = "#E9DBC9"   # 고른 칩 (지금 열린 것 말고)
+MANE = "#A07E52"        # 풍뎅이 갈기색 (이름표 타일)
+BLUSH = "#F0AFBB"       # 볼터치 핑크 (포인트로 조금만)
+BLUSH_SOFT = "#FCEDEF"
+SIDEBAR = "#2B231C"     # 왼쪽 메뉴 (진한 에스프레소)
+SIDE_TITLE = "#F6EEE4"
+SIDE_TXT = "#A8998B"
+SIDE_DIM = "#7D6E61"
+SIDE_ACTIVE = "#43372C"
+SIDE_HOVER = "#362C23"
+SIDE_LINE = "#3A3027"
+OK = "#3C8556"
+OK_SOFT = "#E8F2EA"
+WARN = "#A8691A"
+WARN_SOFT = "#FBF0DD"
+ERR = "#BF4038"
+ERR_SOFT = "#FBE9E6"
+SAT = "#4F6EA3"         # 달력 토요일 (일요일은 ERR)
+LOG_BG = WELL
+LOG_FG = "#3B3028"
 
-FONT = "맑은 고딕"
+FONT = "맑은 고딕"       # 본문 글꼴 (Pretendard가 있으면 그것)
+FONT_MED = None         # 중간 굵기 글꼴 이름 (없으면 FONT)
+FONT_SEMI = None        # 제목용 세미볼드 글꼴 이름 (없으면 FONT 굵게)
+NUM_FONT = None         # 시계 숫자용 (숫자 폭이 같은 글꼴)
+DESIGN = Path(__file__).resolve().parent / "디자인"
+SV_SHEET_SHA = "53ed58af7368a9ef6727997a8b4ca22b480611ba65e3a25e7bf4c69fe7567d27"   # sv_ttk 2.5~2.6 원본 그림
+SCALE = 1.0             # 화면 배율 (100% = 1.0). setup_style에서 정한다
+
+
+def load_fonts():
+    """디자인/글꼴 의 Pretendard를 이 프로그램 안에서만 쓰게 등록한다 (PC에 설치하지 않음, 끄면 사라짐)."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    for f in sorted((DESIGN / "글꼴").glob("*.otf")):
+        try:
+            ctypes.windll.gdi32.AddFontResourceExW(str(f), 0x10, 0)     # FR_PRIVATE
+        except Exception:
+            pass
 
 
 def pick_font(root):
-    global FONT
+    global FONT, FONT_MED, FONT_SEMI, NUM_FONT
     fams = set(tkfont.families(root))
     for f in ("Pretendard", "Pretendard Variable", "Noto Sans KR", "맑은 고딕", "Malgun Gothic"):
         if f in fams:
             FONT = f
             break
+    if FONT == "Pretendard":
+        FONT_MED = "Pretendard Medium" if "Pretendard Medium" in fams else None
+        FONT_SEMI = "Pretendard SemiBold" if "Pretendard SemiBold" in fams else None
+    NUM_FONT = next((f for f in ("Segoe UI Semibold",) if f in fams), None)
     return FONT
+
+
+def font(size, weight="normal"):
+    """글꼴 묶음. weight: normal · medium · semibold · bold"""
+    if weight == "semibold":
+        return (FONT_SEMI, size) if FONT_SEMI else (FONT, size, "bold")
+    if weight == "medium":
+        return (FONT_MED or FONT, size)
+    if weight == "bold":
+        return (FONT, size, "bold")
+    return (FONT, size)
+
+
+def px(n):
+    """100% 화면 기준 픽셀 → 지금 화면 배율에 맞춘 픽셀."""
+    return max(1, round(n * SCALE))
 
 
 def is_private(key):
@@ -148,11 +206,13 @@ def save_settings(d):
 
 
 def setup_style(root):
-    """sv_ttk(윈도우11 느낌) 위에 앱 색을 입힌다."""
+    """sv_ttk(윈도우11 느낌) 위에 풍뎅이 색·글꼴을 입힌다."""
+    global SCALE
     try:
         root.iconbitmap(default=str(APP_DIR / "icon.ico"))   # 모든 창의 아이콘
     except tk.TclError:
         pass
+    load_fonts()
     try:
         import sv_ttk
         sv_ttk.set_theme("light", root)
@@ -160,41 +220,181 @@ def setup_style(root):
         # 화면을 만들기 전에 그 처리를 끝내 두지 않으면 사이드바 같은 직접 칠한 색이 덮어써진다.
         root.update()
         root.unbind_class(root.winfo_class(), "<<ThemeChanged>>")
+        warm_theme(root, sv_ttk)
     except Exception:
         pass
+    try:
+        SCALE = max(1.0, float(root.tk.call("tk", "scaling")) * 72 / 96)
+    except Exception:
+        SCALE = 1.0
     f = pick_font(root)
     st = ttk.Style(root)
-    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkTooltipFont", "TkSmallCaptionFont",
+                 "TkCaptionFont", "SunValleyBodyFont", "SunValleyCaptionFont"):
         try:
-            tkfont.nametofont(name, root).configure(family=f, size=10)
+            tkfont.nametofont(name, root).configure(family=f, size=9 if "Caption" in name else 10)
         except Exception:
             pass
-    st.configure(".", font=(f, 10))
+    root.tk_setPalette(background=CARD, foreground=TEXT, highlightColor=ACCENT, selectBackground=ACCENT_MID,
+                       selectForeground=TEXT, activeBackground=ACCENT_SOFT, activeForeground=TEXT,
+                       insertBackground=TEXT, troughColor=LINE, disabledForeground=MUTED)
+    root.option_add("*TCombobox*Listbox.background", CARD)
+    root.option_add("*TCombobox*Listbox.foreground", TEXT)
+    root.option_add("*TCombobox*Listbox.selectBackground", ACCENT_SOFT)
+    root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
+    root.option_add("*TCombobox*Listbox.font", font(10))
+    st.configure(".", font=font(10), background=CARD, foreground=TEXT, selectbackground=ACCENT_MID,
+                 selectforeground=TEXT, insertcolor=TEXT, focuscolor=ACCENT)
+    st.map(".", foreground=[("disabled", MUTED)])
     st.configure("Panel.TFrame", background=CARD)
     st.configure("Bg.TFrame", background=BG)
     st.configure("Card.TLabel", background=CARD, foreground=TEXT)
-    st.configure("CardSub.TLabel", background=CARD, foreground=SUB, font=(f, 9))
-    st.configure("CardTitle.TLabel", background=CARD, foreground=TEXT, font=(f, 11, "bold"))
-    st.configure("Title.TLabel", background=BG, foreground=TEXT, font=(f, 20, "bold"))
-    st.configure("Sub.TLabel", background=BG, foreground=SUB, font=(f, 10))
-    st.configure("Card.TCheckbutton", background=CARD)
-    st.configure("Big.TLabel", background=CARD, foreground=TEXT, font=(f, 22, "bold"))
-    st.configure("Accent.TButton", font=(f, 10, "bold"))
+    st.configure("CardSub.TLabel", background=CARD, foreground=SUB, font=font(9))
+    st.configure("CardTitle.TLabel", background=CARD, foreground=TEXT, font=font(12, "semibold"))
+    st.configure("Title.TLabel", background=BG, foreground=TEXT, font=font(19, "semibold"))
+    st.configure("Sub.TLabel", background=BG, foreground=SUB, font=font(10))
+    st.configure("Card.TCheckbutton", background=CARD, foreground=TEXT)
+    st.configure("TCheckbutton", foreground=TEXT)
+    st.configure("Big.TLabel", background=CARD, foreground=TEXT,
+                 font=(NUM_FONT, 24) if NUM_FONT else font(24, "semibold"))
+    st.configure("TButton", padding=(10, 4, 10, 5))
+    st.configure("Accent.TButton", font=font(10, "semibold"), padding=(10, 4, 10, 5))
+    st.map("Accent.TButton", foreground=[("pressed", "#EFE4D6"), ("disabled", "#FFFFFF")])
     return st
 
 
+def warm_theme(root, sv_ttk):
+    """sv_ttk의 파란 버튼·체크칸 그림을 풍뎅이 색 그림(디자인/sv_ttk_풍뎅이.png)으로 바꾼다.
+    sv_ttk 그림이 바뀐 버전이면(해시가 다르면) 손대지 않는다 → 시험도구/디자인_색입히기.py 로 다시 만들기."""
+    import hashlib
+    theme = Path(sv_ttk.__file__).with_name("theme")
+    warm = DESIGN / "sv_ttk_풍뎅이.png"
+    try:
+        if not warm.exists() or hashlib.sha256((theme / "spritesheet_light.png").read_bytes()).hexdigest() != SV_SHEET_SHA:
+            return False
+        root.tk.call("source", str(theme / "sprites_light.tcl"))        # ::spriteinfo = 밝은 테마 그림 위치
+        root.tk.call("image", "create", "photo", "pd_warm_sheet", "-file", str(warm), "-format", "png")
+        root.tk.eval("""
+            foreach {name x y w h} $::spriteinfo {
+                if {[info exists ::ttk::theme::sv_light::I($name)]} {
+                    $::ttk::theme::sv_light::I($name) copy pd_warm_sheet -from $x $y [expr {$x+$w}] [expr {$y+$h}] \
+                        -compositingrule set
+                }
+            }
+            image delete pd_warm_sheet
+        """)
+        return True
+    except Exception:
+        return False
+
+
+def bg_of(w):
+    """위젯의 바탕색 (둥근 모서리 바깥을 같은 색으로 칠하려고)."""
+    try:
+        return w.cget("background")
+    except tk.TclError:
+        pass
+    try:
+        return ttk.Style(w).lookup(w.cget("style") or w.winfo_class(), "background") or BG
+    except tk.TclError:
+        return BG
+
+
+_CORNERS = {}
+
+
+def _corners(master, r, fill, border, bg, bw=1):
+    """둥근 모서리 그림 4장 (왼위·오른위·왼아래·오른아래). 가장자리를 부드럽게(안티에일리어싱) 미리 섞어 둔다."""
+    key = (r, fill, border, bg, bw)
+    if key in _CORNERS:
+        return _CORNERS[key]
+
+    def rgb(h):
+        h = h.lstrip("#") if h.startswith("#") else "%02x%02x%02x" % tuple(v // 257 for v in master.winfo_rgb(h))
+        return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+    cf, cb, cg = rgb(fill), rgb(border), rgb(bg)
+    ss = 4
+    rows = []
+    for y in range(r):
+        row = []
+        for x in range(r):
+            o = i = 0
+            for sy in range(ss):
+                for sx in range(ss):
+                    d = math.hypot(r - (x + (sx + .5) / ss), r - (y + (sy + .5) / ss))
+                    o += d <= r
+                    i += d <= r - bw
+            o, i = o / ss / ss, i / ss / ss
+            row.append("#%02x%02x%02x" % tuple(round(g * (1 - o) + b * (o - i) + f * i) for f, b, g in zip(cf, cb, cg)))
+        rows.append(row)
+    imgs = []
+    for flip_x, flip_y in ((False, False), (True, False), (False, True), (True, True)):
+        rr = rows[::-1] if flip_y else rows
+        rr = [row[::-1] for row in rr] if flip_x else rr
+        img = tk.PhotoImage(master=master, width=r, height=r)
+        img.put(" ".join("{" + " ".join(row) + "}" for row in rr))
+        imgs.append(img)
+    _CORNERS[key] = imgs
+    return imgs
+
+
+def round_rect(cv, x, y, w, h, r, fill, bg, border=None, tag="rr"):
+    """캔버스에 부드러운 둥근 사각형을 그린다 (테두리 1픽셀은 border 색)."""
+    cv.delete(tag)
+    if w <= 0 or h <= 0:
+        return
+    r = max(0, min(int(r), w // 2, h // 2))
+    border = border or fill
+
+    def rect(x1, y1, x2, y2, c):
+        cv.create_rectangle(x1, y1, x2, y2, fill=c, outline="", width=0, tags=tag)
+    if border == fill:
+        rect(x + r, y, x + w - r, y + h, fill)
+        rect(x, y + r, x + w, y + h - r, fill)
+    else:
+        rect(x + r, y + 1, x + w - r, y + h - 1, fill)
+        rect(x + 1, y + r, x + w - 1, y + h - r, fill)
+        rect(x + r, y, x + w - r, y + 1, border)
+        rect(x + r, y + h - 1, x + w - r, y + h, border)
+        rect(x, y + r, x + 1, y + h - r, border)
+        rect(x + w - 1, y + r, x + w, y + h - r, border)
+    if r:
+        nw, ne, sw, se = _corners(cv, r, fill, border, bg)
+        for img, (cx, cy) in ((nw, (x, y)), (ne, (x + w - r, y)), (sw, (x, y + h - r)), (se, (x + w - r, y + h - r))):
+            cv.create_image(cx, cy, image=img, anchor="nw", tags=tag)
+
+
+def round_inset(r):
+    """둥근 사각형 안에 네모난 위젯을 넣을 때 띄울 거리 (모서리가 테두리를 덮지 않게)."""
+    return max(1, math.ceil(r - (r - 1.5) / math.sqrt(2)))
+
+
+def round_back(outer, fill, border, r, back):
+    """outer 프레임 뒤에 꽉 차는 둥근 사각형 캔버스를 깐다 (크기가 바뀌면 다시 그림)."""
+    cv = tk.Canvas(outer, background=back, highlightthickness=0, bd=0)
+    cv.place(x=0, y=0, relwidth=1, relheight=1)
+    cv.bind("<Configure>", lambda e: round_rect(cv, 0, 0, e.width, e.height, r, fill, back, border))
+    return cv
+
+
 class Card(ttk.Frame):
-    """흰 바탕 + 얇은 테두리 카드. title/sub 를 주면 머리글을 붙인다."""
+    """흰 바탕 + 얇은 테두리의 둥근 카드. title/sub 를 주면 머리글을 붙인다."""
 
     def __init__(self, master, title=None, sub=None, pad=16):
-        outer = tk.Frame(master, background=BORDER)
+        self.back = bg_of(master)
+        outer = tk.Frame(master, background=self.back, bd=0, highlightthickness=0)
+        self.radius = px(12)
+        round_back(outer, CARD, BORDER, self.radius, self.back)
         super().__init__(outer, style="Panel.TFrame", padding=pad)
-        super().pack(fill="both", expand=True, padx=1, pady=1)
+        inset = round_inset(self.radius)
+        super().pack(fill="both", expand=True, padx=inset, pady=inset)
         self.outer = outer
         if title:
             ttk.Label(self, text=title, style="CardTitle.TLabel").pack(anchor="w")
         if sub:
-            ttk.Label(self, text=sub, style="CardSub.TLabel", wraplength=900, justify="left").pack(anchor="w", pady=(2, 8))
+            ttk.Label(self, text=sub, style="CardSub.TLabel", wraplength=900, justify="left").pack(anchor="w", pady=(3, 8))
+        elif title:
+            tk.Frame(self, height=px(4), background=CARD).pack(fill="x")
 
     # 바깥 테두리 프레임을 배치한다
     def pack(self, **kw):
@@ -206,20 +406,33 @@ class Card(ttk.Frame):
         return self
 
 
-class LogBox(tk.Frame):
-    """어두운 터미널 느낌 로그창."""
+class Well(tk.Frame):
+    """카드 안의 오목한 크림색 칸 (둥근 모서리). 안에 넣을 위젯은 .inner 에."""
+
+    def __init__(self, master, r=10):
+        back = bg_of(master)
+        super().__init__(master, background=back)
+        r = px(r)
+        round_back(self, WELL, BORDER, r, back)
+        self.inner = tk.Frame(self, background=WELL)
+        self.inner.pack(fill="both", expand=True, padx=round_inset(r), pady=round_inset(r))
+
+
+class LogBox(Well):
+    """기록창: 오목한 크림색 칸 (글자는 고정폭)."""
 
     def __init__(self, master, height=12):
-        super().__init__(master, background=LOG_BG)
-        self.text = tk.Text(self, height=height, background=LOG_BG, foreground=LOG_FG, insertbackground=LOG_FG,
-                            relief="flat", bd=0, padx=12, pady=10, font=("Consolas", 10), wrap="word",
-                            state="disabled")
-        sb = ttk.Scrollbar(self, command=self.text.yview)
+        super().__init__(master)
+        box = self.inner
+        self.text = tk.Text(box, height=height, background=LOG_BG, foreground=LOG_FG, insertbackground=LOG_FG,
+                            relief="flat", bd=0, padx=10, pady=6, font=("Consolas", 10), wrap="word",
+                            state="disabled", highlightthickness=0, selectbackground=ACCENT_MID,
+                            selectforeground=TEXT)
+        sb = ttk.Scrollbar(box, command=self.text.yview)
         self.text.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.text.pack(side="left", fill="both", expand=True)
-        for tag, color in (("ok", "#4ADE80"), ("warn", "#FBBF24"), ("err", "#F87171"), ("dim", "#64748B"),
-                           ("hi", "#A5B4FC")):
+        for tag, color in (("ok", OK), ("warn", WARN), ("err", ERR), ("dim", MUTED), ("hi", ACCENT)):
             self.text.tag_configure(tag, foreground=color)
 
     def add(self, msg):
@@ -254,21 +467,35 @@ class StatusLine(ttk.Label):
 
 
 class ScrollArea(ttk.Frame):
-    """세로 스크롤 영역. 안쪽은 .inner"""
+    """세로 스크롤 영역. 안쪽은 .inner (내용이 다 보이면 스크롤 막대는 숨긴다)"""
 
     def __init__(self, master):
         super().__init__(master, style="Bg.TFrame")
         self.canvas = tk.Canvas(self, background=BG, highlightthickness=0, bd=0)
-        sb = ttk.Scrollbar(self, command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
+        self.sb = ttk.Scrollbar(self, command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.sb.set)
+        self.sb_on = False
         self.canvas.pack(side="left", fill="both", expand=True)
         self.inner = ttk.Frame(self.canvas, style="Bg.TFrame")
         win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(win, width=e.width))
+        self.inner.bind("<Configure>", lambda e: (self.canvas.configure(scrollregion=self.canvas.bbox("all")),
+                                                  self.fit()))
+        self.canvas.bind("<Configure>", lambda e: (self.canvas.itemconfigure(win, width=e.width), self.fit()))
         self.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self.wheel))
         self.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+
+    def fit(self):
+        """내용이 칸보다 길 때만 스크롤 막대를 보인다. (조금 넘칠 때 켰다 껐다 하지 않게 여유를 둔다)"""
+        need, have = self.inner.winfo_reqheight(), self.canvas.winfo_height()
+        if have <= 1:
+            return
+        if not self.sb_on and need > have:
+            self.sb_on = True
+            self.sb.pack(side="right", fill="y", before=self.canvas)
+        elif self.sb_on and need < have - px(40):
+            self.sb_on = False
+            self.sb.pack_forget()
+            self.canvas.yview_moveto(0)
 
     def wheel(self, e):
         if self.inner.winfo_height() > self.canvas.winfo_height():
@@ -489,7 +716,9 @@ class JobList(ttk.Frame):
         self.win = None
         self.app, self.key, self.get_form, self.put_form, self.name_of = app, key, get_form, put_form, name_of
         self.box = tk.Listbox(self, height=4, activestyle="none", exportselection=False, relief="flat",
-                              highlightthickness=1, highlightbackground=BORDER, font=(FONT, 9))
+                              highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT_MID,
+                              background=WELL, foreground=TEXT, selectbackground=ACCENT_MID, selectforeground=TEXT,
+                              font=font(9), bd=0)
         self.box.pack(fill="x")
         self.box.bind("<Double-Button-1>", self.on_double)
         self.box.bind("<Return>", lambda e: self.show())
@@ -574,24 +803,37 @@ class JobList(ttk.Frame):
 
 def page_header(parent, title, sub):
     h = ttk.Frame(parent, style="Bg.TFrame")
-    h.pack(fill="x", pady=(0, 14))
+    h.pack(fill="x", pady=(0, 16))
     ttk.Label(h, text=title, style="Title.TLabel").pack(anchor="w")
-    ttk.Label(h, text=sub, style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+    ttk.Label(h, text=sub, style="Sub.TLabel").pack(anchor="w", pady=(4, 0))
     return h
 
 
-class StatusPill(tk.Label):
-    """오른쪽 위 상태 표시 (대기/실행 중/완료)."""
-    COLORS = {"idle": ("#EEF0F5", SUB), "run": ("#E0E7FF", ACCENT), "ok": ("#DCFCE7", OK),
-              "warn": ("#FEF3C7", WARN), "err": ("#FEE2E2", ERR)}
+class StatusPill(tk.Canvas):
+    """상태 표시 알약 (대기/실행 중/완료). 점 + 글자, 둥근 바탕."""
+    COLORS = {"idle": ("#F3EEE8", SUB), "run": (ACCENT_SOFT, ACCENT), "ok": (OK_SOFT, OK),
+              "warn": (WARN_SOFT, WARN), "err": (ERR_SOFT, ERR)}
 
     def __init__(self, master, text="대기", kind="idle"):
-        super().__init__(master, padx=12, pady=4, font=(FONT, 9, "bold"))
+        self.back = bg_of(master)
+        super().__init__(master, background=self.back, highlightthickness=0, bd=0, width=1, height=1)
+        self.font = tkfont.Font(master=self, font=font(9, "semibold"))
+        self.shown = None
         self.set(text, kind)
 
     def set(self, text, kind="idle"):
+        if (text, kind) == self.shown:
+            return
+        self.shown = (text, kind)
         bg, fg = self.COLORS.get(kind, self.COLORS["idle"])
-        self.configure(text="● " + text, background=bg, foreground=fg)
+        pad, dot, gap = px(11), px(6), px(7)
+        w = pad + dot + gap + self.font.measure(text) + pad + 1
+        h = self.font.metrics("linespace") + px(9)
+        self.configure(width=w, height=h)
+        self.delete("all")
+        round_rect(self, 0, 0, w, h, h // 2, bg, self.back, tag="pill")
+        round_rect(self, pad, (h - dot) // 2, dot, dot, dot // 2, fg, bg, tag="dot")
+        self.create_text(pad + dot + gap, h // 2, text=text, anchor="w", font=self.font, fill=fg)
 
 
 def open_folder(p):

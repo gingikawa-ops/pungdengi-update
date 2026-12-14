@@ -37,10 +37,14 @@ class PopconTab(ttk.Frame):
         U.page_header(self, "팝콘D플레이 취소표 감시",
                       "기간 안 모든 회차를 돌며 취소표를 찾고, 열리면 0원일 때 [결제하기]까지 눌러 줘요. 확인창과 다음 화면은 직접 하세요.")
         top = ttk.Frame(self, style="Bg.TFrame")
-        top.pack(fill="x")
+        top.pack(fill="both", expand=True)
 
+        # 실행 카드를 먼저 오른쪽에 붙여서 창이 좁아도 [감시 시작] 버튼이 눌리지 않게 (네이버 탭과 같은 방식)
+        r = U.Card(top, "실행").pack(side="right", fill="y")
         # 설정 카드
-        c = U.Card(top, "감시 설정").pack(side="left", fill="both", expand=True, padx=(0, 12))
+        area = U.ScrollArea(top)        # 창이 낮아도 아래 칸(아이디·비밀번호)까지 스크롤로 볼 수 있게
+        area.pack(side="left", fill="both", expand=True, padx=(0, 12))
+        c = U.Card(area.inner, "감시 설정").pack(fill="x")
         g = ttk.Frame(c, style="Panel.TFrame")
         g.pack(fill="x")
         # 기본값은 2차 사전예약(12/11~1/10, reserve/view/124) 기준 (2026-12-10). 예전 기본값(1차: 121, 12/1~12/10)을
@@ -99,8 +103,7 @@ class PopconTab(ttk.Frame):
                           self.day_until),
                    self.save)
 
-        # 실행 카드
-        r = U.Card(top, "실행").pack(side="left", fill="y")
+        # 실행 카드 (위에서 먼저 붙여 둠)
         self.pill = U.StatusPill(r, "대기")
         self.pill.pack(anchor="w", pady=(0, 12))
         self.btn_start = ttk.Button(r, text="▶  로그인 · 감시 시작", command=self.start, style="Accent.TButton",
