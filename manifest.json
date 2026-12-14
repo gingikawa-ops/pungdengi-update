@@ -1,9 +1,9 @@
 {
- "version": "2026-12-14 21:43 bc5a987",
- "commit": "70e32a3701628e7e36c88ea937f4a36a6ec8ae92",
+ "version": "2026-12-14 21:43 f5d30e3",
+ "commit": "d32fd721ec6b902c52cb70be18fb47b3de428b8e",
  "files": {
   "icon.ico": "12d74aba7d35b1da9318d36c3f6b5731a32bcaf9c81c6d3f1161a5fd0b1d086f",
-  "src/app_main.py": "ec16db33738826d436fce6236c4aa8bfce1c33231e1b9be30278d846c3054b27",
+  "src/app_main.py": "7a04cb9cd4f348923696bdd5e11b9f8b706079e04d14a70c69a23870c968432a",
   "src/cgv_gui.py": "d2a2a20a7e68c3a8d9b753f3b33aca74ed7866bed626492ed1a8c0e2062c7bf6",
   "src/cgv_seats.json": "6efddbfaaeaf5e2a9626357f1fdb644fca8347cddb356efad77e72c6fa19fb44",
   "src/cgv_theaters.json": "0cab62597bf6b6855d0cc38189b7b6dffbc5c40422ba8f08de5648c24e75af16",
@@ -25,7 +25,7 @@
   "src/tab_rec.py": "aa4f0d6cfb5d57364e679c2be8514fa5a62d2ba4f19985be5b0954b377fe92f1",
   "src/telegram_setup.py": "67475b580cbd6f9ad2cb87d175724c801d4b99fe18dcee30fa3a63000d1192f9",
   "src/tg_send.py": "6d0687a1d77e6e5550a825339d321d677404e9ba6a2780c7819e01a0dddb052a",
-  "src/ui_common.py": "6094205a75d630f692e718f7be6764ef32b4274954d8251e9057687c37f6fed2",
+  "src/ui_common.py": "52359ad3fb146583f1f7d1ece7d6755ab9815d37d5b306bd032641ccdd2a7989",
   "src/디자인/sv_ttk_풍뎅이.png": "40a801008bbdefb30f7404a4b38c9acd8440cc176408c56773c50fe6b8871a4f",
   "src/디자인/글꼴/OFL.txt": "b04538c9abec39a3db75108cf0af0fd9c77032fe8aa2cf38345b4d250e98e38e",
   "src/디자인/글꼴/Pretendard-Bold.otf": "2e91915fab54df71cc9598ebf608b2bdb54c6fe3c066ac61dff0bc44fca71cc7",
