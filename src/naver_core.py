@@ -785,18 +785,24 @@ FIRE_JS = r"""async (a) => {
   const T0 = performance.now(), out = {steps: [], tried: []};
   const post = async (rq, body, ms) => { const c = new AbortController(), tm = setTimeout(() => c.abort(), ms);
     try { const r = await fetch(rq.url, {method: 'POST', headers: rq.headers, body: JSON.stringify(body), credentials: 'include', signal: c.signal});
-      let j = null; try { j = await r.json(); } catch (e) {} return {status: r.status, j: j || {}}; } finally { clearTimeout(tm); } };
+      let j = null; try { j = await r.json(); } catch (e) {}
+      const hd = ['age', 'x-cache', 'cache-control', 'via', 'cf-cache-status'].map(k => r.headers.get(k) ? k + '=' + r.headers.get(k) : '').filter(Boolean).join(' ');
+      return {status: r.status, j: j || {}, hd}; } finally { clearTimeout(tm); } };
   const hhmm = h => String(h.unitStartTime || '').slice(11, 16);
   // 날짜별 시간 목록을 한꺼번에 받는다 (날짜가 여럿이어도 한 번 걸리는 시간).
   // 12/14 23:45 실제(12/20 21:00): 달력엔 빈자리가 떴는데 시간 목록은 그 순간 '빈 시간 없음', 0.37초 뒤 화면엔 보였다
   // → 원하는 빈 시간이 안 보이면 포기하지 않고 a.retry_ms 동안 바로바로 다시 받는다.
-  let cands = [], round = 0;
+  let cands = [], round = 0, i0 = 0; const trace = []; out.trace = trace;
   while (true) {
     round++; const steps = [];
     const lists = await Promise.all(a.days.map(async day => {
       const hb = JSON.parse(JSON.stringify(a.hourly.body)), sp = hb.variables.scheduleParams;
       sp.startDateTime = day.date + 'T00:00:00+09:00'; sp.endDateTime = day.date + 'T00:00:00+09:00';
-      try { const hr = await post(a.hourly, hb, 1500);
+      // 12/15 00:26 실제(12/18): 7번(744ms) 다시 받아도 '빈 시간 없음', 응답이 53ms로 평소(115~165ms)보다 빨랐다 → 묵은 응답(캐시)일 수 있어
+      // 다시 받을 때는 주소에 매번 다른 값을 붙여 새 응답을 받게 해 보고, 응답 머리글(캐시 표시)과 걸린 시간을 남긴다.
+      const rq = round > 1 ? Object.assign({}, a.hourly, {url: a.hourly.url + (a.hourly.url.includes('?') ? '&' : '?') + '_=' + Date.now() + i0++}) : a.hourly;
+      try { const t1 = performance.now(), hr = await post(rq, hb, 1500);
+        if (trace.length < 12) trace.push(Math.round(performance.now() - t1) + 'ms' + (hr.hd ? '[' + hr.hd + ']' : ''));
         const bs = ((hr.j.data || {}).schedule || {}).bizItemSchedule; return (bs && bs.hourly) || []; }
       catch (e) { steps.push(day.date + ' 시간 목록 실패 ' + e); return null; } }));
     if (out.hourly_ms == null) out.hourly_ms = Math.round(performance.now() - T0);
@@ -5399,7 +5405,15 @@ class Worker(threading.Thread):
         self.log(f"{name}: ⚡ (바로 보내기) {r.get('label') or ', '.join(x['date'] for x in days)} → {what} · "
                  f"신호 뒤 {t0 - t_sig:.2f}초에 시작, 시간 목록 {r.get('hourly_ms')}ms"
                  + (f" (다시 받기 {r.get('rounds')}번, {r.get('found_ms')}ms)" if (r.get('rounds') or 1) > 1 else "")
+                 + (f" · 시간 목록 응답들: {', '.join(r.get('trace') or [])}" if not sl else "")
                  + (f", 요청 보냄 +{r.get('sent_ms')}ms, 응답 {r.get('ms')}ms" if sl else ""))
+        if not sl and not r.get("err") and retry_ms > 0:
+            # 12/15 00:26: 빈자리가 보였다 사라졌는데 아무 소식이 없었다 → 한 줄 알림 (날짜마다 1분에 한 번)
+            told = self.__dict__.setdefault("fire_gone_told", {})
+            key = ",".join(x["date"][5:] for x in days)
+            if time.time() - told.get(key, 0) > 60:
+                told[key] = time.time()
+                telegram_bg(f"👀 {key.replace('-', '/')} 빈자리가 잠깐 보였는데 시간 목록에 뜨기 전에 사라졌어요 (다른 사람이 먼저). 계속 살펴요.", self.log)
         if sl and not r.get("bookingId") and "RT47" not in codes:
             self.fire_fails = getattr(self, "fire_fails", 0) + 1
             if self.fire_fails >= FIRE_FAIL_MAX:
