@@ -11,12 +11,17 @@ import hashlib
 import io
 import json
 import os
+import re
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
 REPO = "gingikawa-ops/pungdengi-update"
-MANIFEST_URL = f"https://raw.githubusercontent.com/{REPO}/main/manifest.json"
+MANIFEST_URL = f"https://raw.githubusercontent.com/{REPO}/main/manifest.json"     # 5분쯤 늦을 수 있음 (GitHub이 저장해 둠)
+# 늦지 않게: 먼저 main의 최신 커밋 번호를 묻고(저장 안 되는 주소), 그 번호가 박힌 주소로 manifest를 받는다
+REFS_URL = f"https://github.com/{REPO}.git/info/refs?service=git-upload-pack"
+API_URL = f"https://api.github.com/repos/{REPO}/commits/main"       # 위가 안 될 때 (PC당 1시간 60번까지)
+PINNED_URL = "https://raw.githubusercontent.com/" + REPO + "/{head}/manifest.json"
 ZIP_URL = "https://codeload.github.com/" + REPO + "/zip/{commit}"
 SRC = Path(__file__).resolve().parent
 HOME = SRC.parent
@@ -33,8 +38,11 @@ def log(msg):
         pass
 
 
-def fetch(url, timeout, limit):
-    req = urllib.request.Request(url, headers={"User-Agent": "pungdengi-updater", "Cache-Control": "no-cache"})
+def fetch(url, timeout, limit, accept=None):
+    headers = {"User-Agent": "pungdengi-updater", "Cache-Control": "no-cache"}
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = r.read(limit + 1)
     if len(data) > limit:
@@ -54,6 +62,38 @@ def target(name):
     return SRC.joinpath(*p.parts[1:])
 
 
+def is_hex40(t):
+    return len(t) == 40 and all(c in "0123456789abcdef" for c in t)
+
+
+def latest_head():
+    """공개 저장소 main의 지금 커밋 번호. 못 알아내면 None (그러면 조금 늦을 수 있는 주소를 쓴다)."""
+    try:
+        m = re.search(rb"([0-9a-f]{40}) refs/heads/main[\n\0 ]", fetch(REFS_URL, 4, 1024 * 1024))
+        if m:
+            return m.group(1).decode()
+    except Exception:
+        pass
+    try:
+        t = fetch(API_URL, 4, 1024, accept="application/vnd.github.sha").decode().strip()
+        if is_hex40(t):
+            return t
+    except Exception:
+        pass
+    return None
+
+
+def load_manifest(manifest_url):
+    if manifest_url == MANIFEST_URL:
+        head = latest_head()
+        if head:
+            try:
+                return json.loads(fetch(PINNED_URL.format(head=head), 5, 1024 * 1024).decode("utf-8"))
+            except Exception:
+                pass
+    return json.loads(fetch(manifest_url, 5, 1024 * 1024).decode("utf-8"))
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -63,9 +103,9 @@ def run(manifest_url=MANIFEST_URL, zip_url=ZIP_URL):
     if not (SRC / ".배포판").exists():
         return False
     try:
-        m = json.loads(fetch(manifest_url, 5, 1024 * 1024).decode("utf-8"))
+        m = load_manifest(manifest_url)
         commit, files = str(m["commit"]), dict(m["files"])
-        if not (len(commit) == 40 and all(c in "0123456789abcdef" for c in commit)):
+        if not is_hex40(commit):
             raise ValueError("이상한 버전 표시")
         todo = {}
         for name, want in files.items():
