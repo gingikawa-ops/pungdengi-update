@@ -254,6 +254,23 @@ def times_for(cfg, month, day):
     return cfg.get("times") or ["*"]
 
 
+def hhmm_of(site_time):
+    """'오후 4:30' → '16:30'. 모양이 다르면 None ('*'는 그대로)."""
+    if site_time == "*":
+        return "*"
+    m = re.fullmatch(r"\s*(오전|오후)\s*(\d{1,2}):(\d{2})\s*", site_time or "")
+    if not m:
+        return None
+    h = int(m[2]) % 12 + (12 if m[1] == "오후" else 0)
+    return f"{h:02d}:{m[3]}"
+
+
+def site_of(hhmm):
+    """'16:30' → '오후 4:30' (기록·알림에 쓰는 사이트 표기)."""
+    h, m = int(hhmm[:2]), hhmm[3:5]
+    return f"{'오전' if h < 12 else '오후'} {h if h <= 12 else h - 12}:{m}"
+
+
 def open_targets(open_dt, wins):
     """오픈 전 새로고침 시각: 창 k는 오픈 k초 전에 한 번 (창 3개면 3·2·1초 전) + 마지막 = 오픈 시각.
     12/14 가원 님: "새로고침 시각도 없애줘 그냥 당연한거야 오픈시간 전 1초 2초 3초. 만약 창2개면 1초 2초"."""
@@ -721,6 +738,9 @@ def page_next_close(o, st):
     return lo, hi
 
 
+SLOT_CAP = 45        # 한 타임 정원 (12/14 22:43 실제 시간 목록: 22타임 모두 unitStock 45)
+
+
 def page_pattern(now=None):
     """서버시간 옆에 보일 (제목, 내용). 열림 기준으로 (12/14 가원 님: "닫힘을 열림기준으로 n시간 뒤라고"). 기록이 늘 때마다 바뀐다."""
     now = now or time.time()
@@ -742,9 +762,68 @@ def page_pattern(now=None):
         while b + st["hi"] * 60 < now:
             b += 4 * 3600
         lines.append(f"다음  {hm(b + st['lo'] * 60)}~{hm(b + st['hi'] * 60)}쯤 닫힐 듯")
+    lines.append(f"정원  한 타임 {SLOT_CAP}명")
     return f"📅 예약 페이지 패턴 (열림 {st['on']}번·닫힘 {st['n']}번 기록)", "\n".join(lines)
 
 
+# 35차 (12/14 밤) 요청 바로 보내기 = 팝콘식 '장전': 마지막 버튼이 보내는 요청(submitBooking)은 시간마다 7개 값만 다르다
+# (22:43 성공·22:45 마감 기록 비교: slotId, priceTypeJson[0].slotId, startMinute/endMinute, startDate/endDate, startDateTime/endDateTime).
+# → 지난번 실제 요청을 틀로 두고, 일정 데이터에 빈자리가 보이면 그 날짜의 시간 목록(hourlySchedule)을 창 안에서 받아
+#   번호만 바꿔 바로 보낸다. 화면 누르기(1.2~1.7초)는 그대로 같이 가고, 마지막 버튼 직전에 이 결과를 본다:
+#   됐으면 끝, '마감(RT47)'이면 누르지 않고 다음으로, 그 밖(틀이 안 먹음 등)이면 예전처럼 화면에서 누른다.
+DIRECT_FIRE = True
+FIRE_FILE = "바로보내기_틀.json"     # BASE 아래 (이 PC에만 둔다: 이름·연락처·보안 값이 들어 있어 올리지 않음)
+FIRE_FAIL_MAX = 2                   # '마감' 말고 다른 오류가 이만큼 연달아 나면 이번 실행에선 끈다
+FIRE_WAIT = 6.5                     # 바로 보낸 요청이 끝나기를 기다리는 최대 시간 (시간 목록 1.5초 + 요청 1.5초×3). 보통 0.6초 안
+FIRE_TRIES = 3                      # 한 신호에 '마감'이면 다음 빈 시간으로 이어 보내는 횟수 (12/14 22:54: 23일·24일이 같이 열렸는데
+                                    # 23일 '마감'에 2.7초를 쓰고 24일로 가서 둘 다 놓침 → 창 안에서 바로 다음 것으로)
+FIRE_JS = r"""async (a) => {
+  const T0 = performance.now(), out = {steps: [], tried: []};
+  const post = async (rq, body, ms) => { const c = new AbortController(), tm = setTimeout(() => c.abort(), ms);
+    try { const r = await fetch(rq.url, {method: 'POST', headers: rq.headers, body: JSON.stringify(body), credentials: 'include', signal: c.signal});
+      let j = null; try { j = await r.json(); } catch (e) {} return {status: r.status, j: j || {}}; } finally { clearTimeout(tm); } };
+  const hhmm = h => String(h.unitStartTime || '').slice(11, 16);
+  // 날짜별 시간 목록을 한꺼번에 받는다 (날짜가 여럿이어도 한 번 걸리는 시간)
+  const lists = await Promise.all(a.days.map(async day => {
+    const hb = JSON.parse(JSON.stringify(a.hourly.body)), sp = hb.variables.scheduleParams;
+    sp.startDateTime = day.date + 'T00:00:00+09:00'; sp.endDateTime = day.date + 'T00:00:00+09:00';
+    try { const hr = await post(a.hourly, hb, 1500);
+      const bs = ((hr.j.data || {}).schedule || {}).bizItemSchedule; return (bs && bs.hourly) || []; }
+    catch (e) { out.steps.push(day.date + ' 시간 목록 실패 ' + e); return null; } }));
+  out.hourly_ms = Math.round(performance.now() - T0);
+  const cands = [];
+  a.days.forEach((day, i) => {
+    const hs = lists[i]; if (!hs) return;
+    const free = hs.filter(h => h.isSaleDay !== false && h.isUnitSaleDay !== false && (h.unitStock || 0) > (h.unitBookingCount || 0) && h.slotId);
+    let c = [];
+    if (day.times.includes('*')) c = free; else for (const t of day.times) { const h = free.find(x => hhmm(x) === t); if (h) c.push(h); }
+    c = c.filter(h => !day.skip.includes(hhmm(h)));
+    if (!c.length) out.steps.push(day.date + ' 원하는 빈 시간 없음 (빈 시간: ' + (free.map(hhmm).join(',') || '없음') + ', 받은 칸 ' + hs.length + ')');
+    for (const h of c) cands.push({day, h});
+  });
+  for (const {day, h} of cands.slice(0, a.tries || 1)) {
+    const body = JSON.parse(JSON.stringify(a.submit.body)), inp = body.variables.input;
+    const tp = (inp.priceTypeJson && inp.priceTypeJson[0]) || {}, hp = (h.prices && h.prices[0]) || {}, np = {};
+    for (const k of Object.keys(tp)) np[k] = (k in hp) ? hp[k] : tp[k];
+    np.bookingCount = 1; np.slotId = h.slotId;
+    inp.priceTypeJson = [np]; inp.slotId = h.slotId;
+    const mm = parseInt(hhmm(h).slice(0, 2), 10) * 60 + parseInt(hhmm(h).slice(3, 5), 10);
+    inp.startMinute = mm; inp.endMinute = mm; inp.startDate = day.date; inp.endDate = day.date;
+    const iso = String(h.unitStartDateTime || '').replace(/(\.\d+)?Z$/, '.000Z');
+    inp.startDateTime = iso; inp.endDateTime = iso;
+    out.slot = {date: day.date, time: hhmm(h)};
+    if (out.sent_ms == null) out.sent_ms = Math.round(performance.now() - T0);
+    let sr; const ts = performance.now();
+    try { sr = await post(a.submit, body, 1500); } catch (e) { out.err = String(e); out.ms = Math.round(performance.now() - ts); return out; }
+    out.ms = Math.round(performance.now() - ts); out.status = sr.status;
+    out.errors = (sr.j.errors || []).map(e => String((e.extensions && e.extensions.code) || e.message || '?').slice(0, 60));
+    out.bookingId = ((sr.j.data || {}).submitBooking || {}).bookingId || null;
+    out.tried.push({date: day.date, time: hhmm(h), ms: out.ms, code: out.bookingId ? 'OK' : (out.errors[0] || String(sr.status))});
+    if (out.bookingId || !out.errors.includes('RT47')) return out;   // 됐거나, '마감'이 아닌 오류면 더 보내지 않는다 (화면 누르기가 이어서)
+  }
+  out.total_ms = Math.round(performance.now() - T0);
+  return out;
+}"""
 CLOSED_TELL_SEC = 20                  # 이만큼 넘게 막혀 있어야 '닫혔어요' 알림 (잠깐 깜빡인 것은 알리지 않음)
 TICKET_RE = re.compile(r"대기열\s*입장\s*정보가\s*유효하지|순번을\s*다시\s*받아\s*주세요")
 REQUEUE_RE = re.compile(r"순번\s*다시\s*받기")
@@ -3144,6 +3223,19 @@ class Worker(threading.Thread):
         """시간을 고른 뒤: 다음 → '네' 채우기 → (켜 두었으면) 마지막 버튼.
         돌려주는 값: 'ready'(직접 누르기), 'booked', 'pressed'(눌렀는데 완료 확인 못 함), 'other'(다른 창이 이미 누름).
         마지막 버튼을 누르기 전에 실패하면 예외를 그대로 올린다."""
+        # 35차: 바로 보낸 요청은 이 화면 안에서 보내는 중이라, [다음]으로 화면이 넘어가면 응답을 못 받는다(가짜 서버: 예약은 됐는데
+        # 결과를 잃고 화면에선 '마감'). → [다음]을 누르기 전에 그 결과를 본다 (보통 신호 뒤 0.6초 안, 요청 시간초과 1.5초).
+        # 됐으면 끝, 같은 시간이 '마감(RT47)'이면 누르지 않고 다음으로, 그 밖이면 예전처럼 화면에서 이어 누른다.
+        if getattr(page, "_fire", None) is not None:
+            t_f = time.time()
+            r0 = await self.fire_result(page, FIRE_WAIT)
+            if r0 and r0.get("bookingId"):
+                return self.fire_booked(name, page, r0)
+            page._fire = None
+            if r0 and picked in (r0.get("closed") or []):
+                raise SlotClosed("바로 보낸 요청이 '마감'")
+            if time.time() - t_f > 0.05:
+                self.log(f"{name}: (바로 보내기) 결과를 {time.time() - t_f:.2f}초 기다린 뒤 화면에서 이어 눌러요.")
         # 단계별 시간 (ms): 새로고침 → 화면 확인·시간 클릭 → [다음] → 예약 화면 → '네' 채우기 → 예약 버튼 → 결과
         steps = []
         found = self.t_found_by.pop(name, None)
@@ -3384,6 +3476,20 @@ class Worker(threading.Thread):
                 self.trace.note(name, f"{took[0]} 창 굳음 → 대신 누름")
         if told:
             step("다른 창 결과 기다림")
+        # 35차: 바로 보낸 요청의 결과를 보고 누른다 (보내는 중이면 끝날 때까지, 요청 시간초과 3초 안). 두 번 예약 요청이 가지 않게.
+        if getattr(page, "_fire", None) is not None:
+            rf = await self.fire_result(page, FIRE_WAIT)
+            if rf and rf.get("bookingId"):
+                if self.submitted == name:
+                    self.submitted = None
+                step("바로 보내기 결과 기다림")
+                return self.fire_booked(name, page, rf)
+            page._fire = None
+            if rf and picked in (rf.get("closed") or []):
+                if self.submitted == name:
+                    self.submitted = None
+                raise SlotClosed("바로 보낸 요청이 '마감'")
+            step("바로 보내기 결과 기다림")
         try:        # 화면 안에서 바로 찾아 표시 (Playwright로 찾으면 새 화면에서 처음이라 40~70ms 더 걸렸다)
             marked = await page.evaluate(MARK_BTN_JS, [FINAL_RE.pattern, "data-nbk-final"])
         except Exception:
@@ -4018,6 +4124,16 @@ class Worker(threading.Thread):
         soft_fail, soft_off_until = 0, 0.0
         sched = None                    # 마지막 가벼운 새로고침의 일정 응답
         force_full, forced_left = False, {}    # forced_left: 마지막으로 본 날짜별 남은 수 (늘면 전체 새로고침)
+        seen_left = {}                         # 방금 일정 데이터에서 본 날짜별 남은 수
+
+        def still_listed(label):
+            """35차: '마감'된 시간의 날짜가 일정 데이터엔 아직 '남은 N'으로 나올 때, 그 N을 '이미 본 수'로 적어 둔다.
+            12/14 22:54 실제: 12/23 오후 7:30이 '남은 1'로 계속 보이는데 누르면 매번 '마감'(1분에 5번). 예전엔 마감 뒤에도
+            '새 빈자리'로 다시 세어 건너뛰기를 지우고 같은 시간을 또 눌렀고, 그 사이 같이 열린 24일을 2.7초 늦게 봤다.
+            → 남은 수가 그보다 더 늘 때만 새 빈자리로 본다."""
+            for k, v in seen_left.items():
+                if label and (label.startswith(f"{int(k[5:7])}/{int(k[8:10])} ") or label.startswith(f"{int(k[8:10])}일 ")):
+                    forced_left[k] = max(forced_left.get(k, 0), v)
         t_signal = 0.0                  # 일정 데이터에 새 빈자리를 보여 준 가벼운 새로고침의 시작 시각
         rush = False                    # 이번엔 간격을 기다리지 않고 바로 전체 새로고침할지
         verify_full = False             # '데이터엔 빈자리' 뒤 전체 새로고침 결과를 기록할 차례인지
@@ -4216,8 +4332,13 @@ class Worker(threading.Thread):
                             continue
                     # 가벼운 새로고침 데이터에서 원하는 날짜의 남은 수가 늘었으면(새 빈자리) 화면의 시간 목록은 묵은 것이라
                     # 거기서 찾지 않고 바로 아래에서 전체 새로고침한다 (예전: 묵은 화면을 0.2~2초 보고 나서 전체 새로고침)
-                    fresh = [k for k, v in self.open_left(sched, cfg).items() if v > forced_left.get(k, 0)] if only else []
+                    seen_left = self.open_left(sched, cfg)
+                    fresh = [k for k, v in seen_left.items() if v > forced_left.get(k, 0)] if only else []
                     # 단, 화면 안 일정 다시 부르기(Apollo)였으면 화면이 이미 새 데이터라 그 자리에서 바로 찾는다 ('2번', 12/14)
+                    # 35차: 새 빈자리 신호 → 화면에서 찾는 것과 함께, 그 날짜의 시간 번호를 받아 예약 요청을 바로 보낸다 (틀이 있을 때)
+                    if (fresh and not open_mode and (getattr(page, "_fire", None) is None or page._fire.done())
+                            and self.fire_ready(page)):
+                        page._fire = asyncio.ensure_future(self.fire_direct(name, page, cfg, list(fresh), cycle_at))
                     in_place = bool(fresh) and getattr(page, "_last_apollo", False) and getattr(self, "apollo_times", None) is not False
                     if in_place:
                         t_ip = time.time()
@@ -4317,6 +4438,15 @@ class Worker(threading.Thread):
                         asyncio.get_running_loop().run_in_executor(None, self.save_sched, name, sched)
             except Exception:
                 picked = None
+            if not open_mode and getattr(page, "_fire", None) is not None and not picked:
+                # 35차: 화면에선 못 찾았어도 바로 보낸 요청이 됐을 수 있다 → 결과를 보고(최대 3.5초), 됐으면 아래에서 마무리
+                rf = await self.fire_result(page, FIRE_WAIT)
+                if rf and rf.get("bookingId"):
+                    picked = rf.get("label")
+                else:
+                    page._fire = None
+                    for lbl in (rf or {}).get("closed") or []:
+                        still_listed(lbl)
             if picked and self.running.is_set() and not blocked_page(page.url):
                 if open_mode:
                     # 오픈런: 창마다 따로 진행한다 (다른 창은 이 시간을 빼고 다음 시간을 노림). 마지막 버튼은 한 창씩.
@@ -4339,7 +4469,9 @@ class Worker(threading.Thread):
                     telegram_bg(f"🔔 빈자리 발견! {picked} → 예매 시도 중", self.log)
                 self.ui.q.put(("picked" if open_mode else "caught", f"{name} 창: {picked}"))   # (17차: 오픈런은 '취소표'가 아님)
                 try:
-                    res = await self.finish(name, page, cfg, picked, 0 if open_mode else FINAL_RETRIES)
+                    res = await self.finish_fire(name, page, cfg, picked, 0 if open_mode else FINAL_RETRIES)
+                    if getattr(page, "_fire_label", None):      # 바로 보내기로 된 시간이 화면에서 고른 시간과 다를 수 있다
+                        picked, page._fire_label = page._fire_label, None
                 except GateBounce as e:
                     # 입구로 넘어감 → 그 시간은 남아 있을 수 있다. 건너뛰지 않고(60초), 화면 저장도 안 하고(입구를 누르는 게 급함)
                     # 다른 창도 그 시간을 노릴 수 있게 풀어 준 뒤 위로 → 입구면 바로 [예약하기]
@@ -4359,6 +4491,7 @@ class Worker(threading.Thread):
                 except SlotClosed as e:
                     # 마감 안내 → 날짜 선택 화면(원래 주소)으로 돌아가 새로고침 감시를 계속한다
                     self.bad_slots[picked] = time.time() + CLOSED_SKIP_SEC
+                    still_listed(picked)
                     if not open_mode:   # 오픈런에선 놓칠 때마다 보내지 않고, 오픈런이 끝날 때 한 번만 알린다
                         telegram_bg(f"❌ {picked} 놓쳤어요 (마감). 계속 살펴요.", self.log)
                     self.caught = None
@@ -5150,6 +5283,151 @@ class Worker(threading.Thread):
         """달력의 day를 표시하면 True(이미 골라져 있으면 'sel'). report_off=True면 그 날짜를 고를 수 없을 때 'off'."""
         return await page.evaluate(DAY_JS, [int(day), report_off])
 
+    # ---------- 요청 바로 보내기 (35차) ----------
+    def fire_save(self, sub, hr):
+        """방금 화면이 보낸 마지막 버튼 요청(+시간 목록 요청)을 다음에 쓸 틀로 둔다. 서버가 알아들은 것(예약됨·마감)만."""
+        try:
+            res = sub.get("res") or {}
+            codes = [str((e.get("extensions") or {}).get("code") or e.get("message")) for e in (res.get("errors") or []) if isinstance(e, dict)]
+            ok = bool(((res.get("data") or {}).get("submitBooking") or {}).get("bookingId"))
+            if not ok and "RT47" not in codes:
+                return
+            body = json.loads(sub["post"])
+            inp = ((body.get("variables") or {}).get("input")) if isinstance(body, dict) else None
+            if not isinstance(inp, dict) or not inp.get("slotId") or not hr:
+                return
+            hb = json.loads(hr["post"])
+            if not isinstance(hb, dict) or "scheduleParams" not in (hb.get("variables") or {}):
+                return
+            old = getattr(self, "fire_tpl", None) or self.fire_load()
+            same = None if not old else old["submit"]["body"]["variables"]["input"].get("csrfToken") == inp.get("csrfToken")
+            self.fire_tpl = {"saved": time.time(), "biz": str(inp.get("businessId")), "item": str(inp.get("bizItemId")),
+                             "submit": {"url": sub["url"], "headers": sub["headers"], "body": body},
+                             "hourly": {"url": hr["url"], "headers": hr["headers"], "body": hb}}
+            first = old is None
+            try:
+                (BASE / FIRE_FILE).write_text(json.dumps(self.fire_tpl, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+            self.log("(바로 보내기) 방금 요청을 틀로 저장했어요" + (" → 다음 빈자리부터 요청을 바로 보내요." if first else
+                     f" (보안 값은 지난번과 {'같아요' if same else '달라요'}).") )
+        except Exception as e:
+            self.log(f"(바로 보내기) 틀 저장 실패 ({e.__class__.__name__})")
+
+    def fire_load(self):
+        try:
+            t = json.loads((BASE / FIRE_FILE).read_text(encoding="utf-8"))
+            return t if t.get("submit") and t.get("hourly") else None
+        except Exception:
+            return None
+
+    def fire_ready(self, page):
+        """지금 이 예약 페이지에 쓸 틀이 있으면 돌려준다."""
+        if not DIRECT_FIRE or getattr(self, "fire_off", False):
+            return None
+        if getattr(self, "fire_tpl", None) is None:
+            self.fire_tpl = self.fire_load() or False
+            if self.fire_tpl:
+                self.log(f"(바로 보내기) 저장해 둔 틀을 읽었어요 ({dur(max(60, time.time() - self.fire_tpl.get('saved', 0)))} 전 것) → 빈자리가 보이면 요청을 바로 보내요.")
+        t = self.fire_tpl
+        if not t or f"/bizes/{t.get('biz')}/items/{t.get('item')}" not in page.url:
+            return None
+        return t
+
+    async def fire_direct(self, name, page, cfg, dates, t_sig):
+        """빈자리가 보인 날짜들의 시간 목록을 창 안에서 받아, 원하는 시간 하나에 예약 요청을 바로 보낸다. 결과 dict (못 보냈으면 slot 없음)."""
+        tpl = self.fire_ready(page)
+        if not tpl:
+            return None
+        days = []
+        order = [(m, int(d)) for m, d in (cfg.get("days") or [])]
+        bad = getattr(self, "bad_slots", {})
+        for key in dates:
+            try:
+                y, m, d = (int(x) for x in key[:10].split("-"))
+            except ValueError:
+                continue
+            times = [hhmm_of(t) for t in (times_for(cfg, m, str(d)) or ["*"])]
+            skip = [hhmm_of(lbl.split(" ", 1)[1]) for lbl, until in bad.items()
+                    if until > time.time() and lbl.startswith(f"{m}/{d} ") and " " in lbl]
+            rank = next((i for i, (mm, dd) in enumerate(order) if dd == d and (mm is None or mm == m)), len(order))
+            days.append((rank, {"date": key[:10], "times": [t for t in times if t], "skip": [t for t in skip if t]}))
+        days = [x for _, x in sorted(days, key=lambda z: z[0])]
+        if not days:
+            return None
+        t0 = time.time()
+        try:
+            r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"], "tries": FIRE_TRIES}), 7)
+        except Exception as e:
+            r = {"err": f"{e.__class__.__name__}: {str(e)[:80]}", "steps": []}
+        r = r or {}
+        sl = r.get("slot")
+        if sl:
+            mo, dd = int(sl["date"][5:7]), int(sl["date"][8:10])
+            r["label"] = f"{mo}/{dd} {site_of(sl['time'])}"
+        codes = r.get("errors") or []
+        lab = lambda x: f"{int(x['date'][5:7])}/{int(x['date'][8:10])} {site_of(x['time'])}"
+        r["closed"] = [lab(x) for x in (r.get("tried") or []) if x.get("code") == "RT47"]
+        for lbl in r["closed"]:                      # '마감'이 확인된 시간은 화면 쪽도 잠깐 건너뛴다
+            if hasattr(self, "bad_slots"):
+                self.bad_slots[lbl] = max(self.bad_slots.get(lbl, 0), time.time() + CLOSED_SKIP_SEC)
+        if len(r.get("tried") or []) > 1:
+            self.log(f"{name}: ⚡ (바로 보내기) 차례로 보냄: " + " → ".join(f"{lab(x)} {x.get('code')} {x.get('ms')}ms" for x in r["tried"]))
+        what = ("✅ 예약됨 (번호 " + str(r.get("bookingId")) + ")" if r.get("bookingId") else
+                "마감(RT47) — 다른 사람이 먼저" if "RT47" in codes else
+                f"안 됨 ({', '.join(codes) or r.get('err') or '응답 모양이 다름'}, 상태 {r.get('status')})" if sl else
+                "보낼 시간을 못 찾음 (" + "; ".join(r.get("steps") or []) [:200] + (r.get("err") or "") + ")")
+        self.log(f"{name}: ⚡ (바로 보내기) {r.get('label') or ', '.join(x['date'] for x in days)} → {what} · "
+                 f"신호 뒤 {t0 - t_sig:.2f}초에 시작, 시간 목록 {r.get('hourly_ms')}ms"
+                 + (f", 요청 보냄 +{r.get('sent_ms')}ms, 응답 {r.get('ms')}ms" if sl else ""))
+        if sl and not r.get("bookingId") and "RT47" not in codes:
+            self.fire_fails = getattr(self, "fire_fails", 0) + 1
+            if self.fire_fails >= FIRE_FAIL_MAX:
+                self.fire_off = True
+                self.log("(바로 보내기) 연달아 안 돼서 이번 실행에선 꺼요 → 화면 누르기로만 해요 (다음 마지막 버튼 뒤 틀을 새로 받아요).")
+        elif sl:
+            self.fire_fails = 0
+        return r
+
+    async def finish_fire(self, name, page, cfg, picked, retries):
+        """finish와 같되, 화면 쪽이 중간에 실패해도(예: 바로 보낸 요청이 먼저 잡아서 화면엔 '마감') 바로 보낸 요청이 됐으면 완료로 본다."""
+        try:
+            return await self.finish(name, page, cfg, picked, retries)
+        except Exception:
+            if getattr(page, "_fire", None) is not None:
+                rf = await self.fire_result(page, FIRE_WAIT)
+                if rf and rf.get("bookingId"):
+                    if self.submitted == name:
+                        self.submitted = None
+                    return self.fire_booked(name, page, rf)
+            raise
+
+    async def fire_result(self, page, wait):
+        """바로 보낸 요청의 결과. 아직이면 wait초까지 기다린다. 없거나 못 받으면 None."""
+        t = getattr(page, "_fire", None)
+        if t is None:
+            return None
+        if not t.done() and wait > 0:
+            try:
+                await asyncio.wait_for(asyncio.shield(t), wait)
+            except Exception:
+                pass
+        if not t.done():
+            return None
+        try:
+            return t.result()
+        except Exception:
+            return None
+
+    def fire_booked(self, name, page, r):
+        self.booked_by = name
+        page._fire_label, page._fire = r.get("label"), None
+        if self.trace:
+            self.trace.mark(name, "예약 완료(바로 보내기)")
+        self.log(f"{name}: 🎉 예약 신청 완료 ({r.get('label')}) — 요청 바로 보내기로 됐어요. 네이버 예약 내역에서 확인하세요.")
+        self.ui.q.put(("booked", f"{name} 창: {r.get('label')}"))
+        return "booked"
+
     async def _log_direct_research(self, name, page, picked, t_press):
         """(연구용, 12/14 20시) 다른 매크로처럼 '빈자리를 보면 예약 요청을 바로 보내기'를 만들려고, 마지막 버튼 요청에서
         시간·날짜·번호 값(DIRECT_SAFE_RE)과, 바로 앞 시간 목록 요청의 변수·그 시간 한 칸의 모양을 남긴다. 하루 3번까지.
@@ -5158,13 +5436,16 @@ class Worker(threading.Thread):
         while time.time() < end and not (getattr(page, "_direct", {}).get("submit") or {}).get("res"):
             await asyncio.sleep(0.1)
         try:
-            today = datetime.date.today().isoformat()
-            cnt = self.__dict__.setdefault("_direct_cnt", {})
-            if cnt.get(today, 0) >= 3:
-                return
             d = getattr(page, "_direct", {})
             sub, hr = d.get("submit"), d.get("hourly")
             if not sub or sub["t"] < t_press - 1:
+                return
+            self.fire_save(sub, hr)         # 35차: 다음 빈자리에 바로 보낼 틀로 둔다 (하루 횟수와 상관없이 늘 새것으로)
+            if getattr(self, "fire_off", False):
+                self.fire_off, self.fire_fails = False, 0       # 새 틀을 받았으니 다시 켠다
+            today = datetime.date.today().isoformat()
+            cnt = self.__dict__.setdefault("_direct_cnt", {})
+            if cnt.get(today, 0) >= 3:
                 return
             cnt[today] = cnt.get(today, 0) + 1
             out = []
