@@ -869,7 +869,9 @@ FIRE_JS = r"""async (a) => {
   out.total_ms = Math.round(performance.now() - T0);
   return out;
 }"""
-FIRE_SALVO = True                   # 한꺼번에 보내기 (12/15 00:35 가원 님 결정: 계정이 막힐 수 있다는 것을 알고 선택)
+# 12/15 02:38 실제: 22개를 동시에 보내자 네이버가 21개를 'Duplicated', 1개를 RT47로 거절 (한 계정의 동시 예약 요청은 하나만 받음)
+# → 한꺼번에 보내기는 네이버에서 안 된다. 끈다 (코드는 남겨 두되 화면 체크박스도 없앰).
+FIRE_SALVO = False  # 예전 값 True:                   # 한꺼번에 보내기 (12/15 00:35 가원 님 결정: 계정이 막힐 수 있다는 것을 알고 선택)
 FIRE_SALVO_MAX = 30                 # 한 신호에 동시에 보내는 요청 수 한도
 SLOT_WARM_SEC = 60                  # 시간 번호(slotId)와 그때 빈 시간을 이만큼마다 다시 받아 둔다
 WARM_JS = r"""async (a) => {
@@ -2620,6 +2622,10 @@ class Worker(threading.Thread):
                                                if k.lower() in ("content-type", "accept") or k.lower().startswith("x-")}}
                             pg.__dict__.setdefault("_direct", {})[kind] = rec
                             pg.__dict__.setdefault("_direct_wait", {})[r] = rec
+                            if kind == "submit":        # 39차: 마지막 버튼 결과를 네이버 응답으로 판단하려고 최근 것들을 둔다
+                                subs = pg.__dict__.setdefault("_submits", [])
+                                subs.append(rec)
+                                del subs[:-40]
                 except Exception:
                     pass
                 # (12/14 저녁, 연구용) 마지막 버튼 직후 3초 동안 보낸 요청의 '모양'만 남긴다: 질의 이름과 값의 이름.
@@ -3028,9 +3034,20 @@ class Worker(threading.Thread):
         c0 = st["closed"] or since          # 켜기 전·다른 PC 기록까지 합친 닫힌 시각
         t0 = datetime.datetime.fromtimestamp(c0)
         lo, hi = (datetime.datetime.fromtimestamp(x) for x in page_next_open(c0, st))
-        head = (f"🔒 예약 페이지가 닫혔어요 ({t0:%H:%M})" if exact and c0 >= since - 60
-                else f"🔒 예약 페이지가 닫혀 있어요 ({t0:%H:%M}부터)" if c0 < since - 60
-                else f"🔒 예약 페이지가 닫혀 있어요 (켜 보니 닫힘, {t0:%H:%M})")
+        if not exact and c0 >= since - 60:
+            # 12/15 05:54 가원 님: 방금 켜서 본 것이지 그때 닫힌 게 아니다 → 닫힌 시각은 기록(4시간마다 +N분)으로 어림하고 그렇게 말한다
+            d = datetime.datetime.fromtimestamp(since)
+            base = d.replace(hour=d.hour - d.hour % 4, minute=0, second=0, microsecond=0).timestamp()
+            est = base + (st["lo"] + st["hi"]) / 2 * 60
+            if est < since:
+                c0 = est
+                lo, hi = (datetime.datetime.fromtimestamp(x) for x in page_next_open(c0, st))
+            te = datetime.datetime.fromtimestamp(c0)
+            head = (f"🔒 예약 페이지가 닫혀 있어요 (지금 켜서 봤어요. 기록으로 보면 {te:%H:%M}쯤 닫힌 듯)" if est < since
+                    else "🔒 예약 페이지가 닫혀 있어요 (지금 켜서 봤어요. 언제 닫혔는지는 몰라요)")
+        else:
+            head = (f"🔒 예약 페이지가 닫혔어요 ({t0:%H:%M})" if exact and c0 >= since - 60
+                    else f"🔒 예약 페이지가 닫혀 있어요 ({t0:%H:%M}부터)")
         self.log(f"{head} → 알림을 보내요. 기록으로 보면 {lo:%H:%M}~{hi:%H:%M}쯤 다시 열려요.")
         telegram_bg(f"{head}. 기록으로 보면 {lo:%H:%M}~{hi:%H:%M}쯤 다시 열려요. "
                     "풍뎅이는 켜 둔 채 기다려요.", self.log)
@@ -3621,9 +3638,36 @@ class Worker(threading.Thread):
                         # 예약 요청이 입구·로그인으로 튕김 → 예약은 안 된 것 (예전엔 '/request가 아니면 완료'로 봐서 가짜 '예약 완료'가 날 수 있었다)
                         break
                     u = page.url
-                    if ("/request" not in u and not ITEM_PAGE_RE.search(u)) or await page.get_by_text(DONE_RE).count():
+                    # 39차 (12/15 02:38 실제): 화면이 예약 화면을 벗어났다고 '완료'로 알렸는데 예약은 안 돼 있었다.
+                    # → 네이버가 이 누름의 예약 요청에 예약 번호를 돌려줬을 때만 완료. 거절(Duplicated 등)이면 완료가 아니다.
+                    #   (예약 요청을 볼 수 없는 화면에서만 예전처럼 화면으로 판단)
+                    v, code = self.submit_verdict(page, t_press)
+                    if v == "ok":
                         done = True
                         break
+                    if v == "err" and code != "RT47":
+                        self.log(f"{name}: [{label}] 요청을 네이버가 거절했어요 ({code}) → 예약 안 됨. 다시 찾아요.")
+                        if self.submitted == name:
+                            self.submitted = None
+                        raise SiteError(f"[{label}] 요청이 거절됨 ({code})")
+                    left_page = "/request" not in u and not ITEM_PAGE_RE.search(u)
+                    if left_page or await page.get_by_text(DONE_RE).count():
+                        if v == "unknown" or (v is None and not getattr(page, "_submits", None)):
+                            done = True         # 예약 요청을 볼 수 없거나 모르는 모양 → 예전처럼 화면으로
+                            break
+                        if v is None and not left_page:
+                            done = True         # '예약 완료' 글자가 실제로 보임
+                            break
+                        if not left_page:
+                            done = True         # (응답 내용은 못 읽었지만) '예약 완료' 글자가 실제로 보임
+                            break
+                        # 요청이 아직 응답 중이거나, 응답을 못 읽었거나, 이 누름의 요청이 없는데 화면만 넘어감 → 완료로 보지 않는다.
+                        # 넘어간 화면에 '예약 완료' 글자가 뜨면 완료, 2초 안에 안 뜨면 '확인 필요'로 알린다.
+                        if await page.get_by_text(DONE_RE).count():
+                            done = True
+                            break
+                        if v != "wait" and time.time() - t_press > 2:
+                            break
                     err = await self.site_error(page, t_press, dup=True)
                     if err and DUP_RE.search(err):
                         dup = err           # '이미 예약하신 내역이 있습니다' → 앞서 누른 것이 된 것. 더 누르지 않는다
@@ -5500,6 +5544,31 @@ class Worker(threading.Thread):
         elif sl:
             self.fire_fails = 0
         return r
+
+    @staticmethod
+    def submit_verdict(page, t_press):
+        """이 누름(t_press) 뒤에 나간 예약 요청의 네이버 응답: ('ok', 번호) / ('err', 코드) / ('wait', None: 아직 응답 중) / ('unknown', None) / (None, None: 요청 없음)."""
+        waiting = False
+        for rec in reversed(getattr(page, "_submits", None) or []):
+            if rec.get("t", 0) < t_press - 0.05:
+                break
+            res = rec.get("res")
+            if res is None:
+                waiting = True
+                continue
+            if not isinstance(res, dict):
+                continue
+            if "why" in res and "data" not in res and "errors" not in res:
+                return "lost", None         # 응답은 왔는데 내용을 못 읽음 (화면이 바로 넘어감)
+            bid = ((res.get("data") or {}).get("submitBooking") or {}).get("bookingId") if isinstance(res.get("data"), dict) else None
+            if bid:
+                return "ok", bid
+            errs = res.get("errors") or []
+            if errs:
+                e0 = errs[0] if isinstance(errs[0], dict) else {}
+                return "err", str((e0.get("extensions") or {}).get("code") or e0.get("message") or "?")[:40]
+            return "unknown", None      # 모르는 모양의 응답 → 화면으로 판단
+        return ("wait", None) if waiting else (None, None)
 
     async def fire_warm(self, name, page, cfg):
         """원하는 날짜들의 시간 번호(slotId)와 지금 빈 시간을 창 안에서 받아 둔다 (한꺼번에 보내기용)."""
