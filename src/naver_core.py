@@ -911,6 +911,27 @@ WARM_JS = r"""async (a) => {
     } catch (e) {} finally { clearTimeout(tm); } }));
   return res;
 }"""
+# 12/15 23:48 가원 님: "예약페이지 막혀있는데 데이터로 취소표 풀린 거는 확인 가능해?" → 닫혀 있을 때 시간 목록을 한 번만 물어
+# 답이 오는지·빈 시간이 있는지 기록에 남긴다 (조회뿐, 예약 요청은 안 보냄). 답 원문은 앞부분만 (개인 값 없는 응답).
+PROBE_JS = r"""async (a) => {
+  const out = [];
+  for (const d of a.dates) {
+    const hb = JSON.parse(JSON.stringify(a.hourly.body)), sp = hb.variables.scheduleParams, t0 = performance.now();
+    sp.startDateTime = d + 'T00:00:00+09:00'; sp.endDateTime = d + 'T00:00:00+09:00';
+    const c = new AbortController(), tm = setTimeout(() => c.abort(), 4000), o = {d};
+    try { const r = await fetch(a.hourly.url + (a.hourly.url.includes('?') ? '&' : '?') + '_=' + Date.now(), {method: 'POST', headers: a.hourly.headers, body: JSON.stringify(hb), credentials: 'include', signal: c.signal});
+      o.status = r.status; const tx = await r.text(); o.ms = Math.round(performance.now() - t0); o.head = tx.slice(0, 160);
+      let j = {}; try { j = JSON.parse(tx); } catch (e) {}
+      o.codes = (j.errors || []).map(e => (e.extensions || {}).code || e.message || '?').slice(0, 3);
+      const bs = ((j.data || {}).schedule || {}).bizItemSchedule, hs = (bs && bs.hourly) || [];
+      o.n = hs.length;
+      o.free = hs.filter(h => h.isSaleDay !== false && h.isUnitSaleDay !== false && (h.unitStock || 0) > (h.unitBookingCount || 0))
+        .map(h => String(h.unitStartTime || '').slice(11, 16) + ' ' + ((h.unitStock || 0) - (h.unitBookingCount || 0)));
+    } catch (e) { o.err = String(e).slice(0, 80); } finally { clearTimeout(tm); }
+    out.push(o);
+  }
+  return out;
+}"""
 CLOSED_TELL_SEC = 20                  # 이만큼 넘게 막혀 있어야 '닫혔어요' 알림 (잠깐 깜빡인 것은 알리지 않음)
 TICKET_RE = re.compile(r"대기열\s*입장\s*정보가\s*유효하지|순번을\s*다시\s*받아\s*주세요")
 REQUEUE_RE = re.compile(r"순번\s*다시\s*받기")
@@ -4350,6 +4371,9 @@ class Worker(threading.Thread):
                              f"(기록으로 보면 {lo:%H:%M}~{hi:%H:%M}쯤 다시 열릴 것 같아요)")
                     await self.snapshot(name, page, "막힘")
                 self.tell_closed(blocked_since)
+                if self.page_closed_at is not None and not getattr(self, "closed_probed", False):
+                    self.closed_probed = True
+                    await self.closed_probe(name, page, cfg)
             else:
                 self.saw_open(page)
             # 12/15 06:13 실제: 새로고침이 실패(이동이 끊김)한 직후 주소가 잠깐 예약 주소라서 '풀렸어요'·🔓 알림이 잘못 나갔다(실제론 닫힘)
@@ -5607,6 +5631,33 @@ class Worker(threading.Thread):
                 return "err", str((e0.get("extensions") or {}).get("code") or e0.get("message") or "?")[:40]
             return "unknown", None      # 모르는 모양의 응답 → 화면으로 판단
         return ("wait", None) if waiting else (None, None)
+
+    async def closed_probe(self, name, page, cfg):
+        """예약 페이지가 닫혀 있을 때 시간 목록(hourlySchedule)을 한 번 물어 답을 기록에 남긴다 (실행마다 한 번, 조회만)."""
+        tpl = getattr(self, "fire_tpl", None) or self.fire_load()
+        if not tpl:
+            self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 이 PC엔 저장해 둔 요청 틀이 없어서 못 물어봤어요.")
+            return
+        today, dates = datetime.date.today(), []
+        for m, d in (cfg.get("days") or [])[:4]:
+            m = m or today.month
+            dates.append(f"{today.year + (1 if m < today.month else 0):04d}-{int(m):02d}-{int(d):02d}")
+        try:
+            res = await asyncio.wait_for(page.evaluate(PROBE_JS, {"hourly": tpl["hourly"], "dates": dates}), 12)
+        except Exception as e:
+            self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 못 물어봤어요 ({type(e).__name__}).")
+            return
+        for o in res or []:
+            md = f"{int(o['d'][5:7])}/{int(o['d'][8:10])}"
+            if o.get("err"):
+                self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회 {md}: 요청이 안 갔어요 ({o['err']})")
+            elif o.get("n"):
+                free = ", ".join(o["free"][:8]) + (" …" if len(o["free"]) > 8 else "")
+                self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회 {md}: 답이 와요 (상태 {o.get('status')}, {o.get('ms')}ms) · "
+                         f"{o['n']}타임 중 빈 시간 {len(o['free'])}개" + (f" ({free})" if free else ""))
+            else:
+                self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회 {md}: 시간 목록이 안 와요 (상태 {o.get('status')}, {o.get('ms')}ms, "
+                         f"오류 {o.get('codes') or '없음'}) · 답 앞부분: {o.get('head')}")
 
     async def fire_warm(self, name, page, cfg):
         """원하는 날짜들의 시간 번호(slotId)와 지금 빈 시간을 창 안에서 받아 둔다 (한꺼번에 보내기용)."""
