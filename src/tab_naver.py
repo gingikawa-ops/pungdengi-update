@@ -657,15 +657,11 @@ class NaverTab(ttk.Frame):
         if self.hwatch.get():
             # 12/16 가원 님: 직접 잡기가 켜져 있으면 시작할 때 한 번 더 묻는다 (조회가 날짜 수만큼 늘어서 날짜 하나일 때 권장)
             n = len(cfg["days"] or [])
-            ans = messagebox.askyesnocancel(
-                "빈 시간 직접 잡기", f"'빈 시간 직접 잡기'가 켜져 있어요. 고른 날짜는 {n}개예요.\n"
-                                    + ("" if n <= 1 else "날짜가 여러 개면 조회가 그만큼 늘어요 (날짜 하나일 때 권장).\n")
-                                    + "\n예: 켠 채로 시작\n아니요: 끄고 시작\n취소: 시작 안 함")
-            if ans is None:
+            if not messagebox.askyesno(
+                    "빈 시간 직접 잡기", f"'빈 시간 직접 잡기'가 켜져 있어요. 고른 날짜는 {n}개예요.\n"
+                                        + ("" if n <= 1 else "날짜가 여러 개면 조회가 그만큼 늘어요 (날짜 하나일 때 권장).\n")
+                                        + "\n켠 채로 시작할까요?"):
                 return
-            if ans is False:
-                self.hwatch.set(False)
-                self.set_hwatch()
         cfg["url"] = core.clean_url(self.url.get())
         self.ensure_worker()
         names = self.worker.plain_open()
