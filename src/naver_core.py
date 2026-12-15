@@ -672,6 +672,20 @@ def page_events(now=None):
     return ev
 
 
+def page_last_close(now, keep=24 * 3600):
+    """(정확히 본 마지막 닫힘, 그 뒤 닫힌 걸 처음 본 때). 열림 기록이 그 뒤에 없을 때만. 방금 켜서 본 닫힘(정확하지 않음)은
+    새로 닫힌 증거가 아니라서 그 앞의 정확한 닫힘을 찾아 올라간다. keep(하루)보다 오래됐으면 모른다고 본다."""
+    known = seen = None
+    for c, cex, o, _ in reversed(page_events(now)):
+        if o is not None or c is None:
+            break
+        if cex:
+            known = c if now - c < keep and c < now - 60 else None
+            break
+        seen = c
+    return known, seen
+
+
 def _page_open_min(ts):
     """2·6·10·14·18·22시에서 몇 분 뒤인지."""
     d = datetime.datetime.fromtimestamp(ts)
@@ -3033,12 +3047,20 @@ class Worker(threading.Thread):
         # 바로 전까지 30초 넘게 열린 걸 봤으면 닫힌 시각이 정확 (켠 직후 남아 있던 예전 화면은 아님)
         exact = (self.page_ok_at is not None and since - self.page_ok_at < 120
                  and self.page_ok_at - self.page_ok_from >= 30)
+        known, seen = page_last_close(since)     # 이번 것을 적기 전에: 정확히 본 마지막 닫힘, 닫힌 걸 처음 본 때
         page_note("closed", since, exact)
         st = page_stats()
         c0 = st["closed"] or since          # 켜기 전·다른 PC 기록까지 합친 닫힌 시각
         t0 = datetime.datetime.fromtimestamp(c0)
         lo, hi = (datetime.datetime.fromtimestamp(x) for x in page_next_open(c0, st))
-        if not exact and c0 >= since - 60:
+        if not exact and known is not None:
+            # 12/15 10:16 회사 PC: 04:54에 닫힌 뒤 계속 닫혀 있는데 '10:12부터'(방금 켠 때)라고 알림 → 기록에 남은 진짜 닫힌 시각을 말한다
+            tk = datetime.datetime.fromtimestamp(known)
+            day = "" if tk.date() == datetime.date.fromtimestamp(since) else f"{tk.month}/{tk.day} "
+            head = f"🔒 예약 페이지가 닫혀 있어요 (지금 켜서 봤어요. 기록으론 {day}{tk:%H:%M}에 닫힌 뒤 열린 적이 없어요)"
+            lo, hi = (datetime.datetime.fromtimestamp(x) for x in page_next_open(known, st))
+        elif not exact:
+            since = min(since, seen or since)
             # 12/15 05:54 가원 님: 방금 켜서 본 것이지 그때 닫힌 게 아니다 → 닫힌 시각은 기록(4시간마다 +N분)으로 어림하고 그렇게 말한다
             d = datetime.datetime.fromtimestamp(since)
             base = d.replace(hour=d.hour - d.hour % 4, minute=0, second=0, microsecond=0).timestamp()
@@ -3052,9 +3074,10 @@ class Worker(threading.Thread):
         else:
             head = (f"🔒 예약 페이지가 닫혔어요 ({t0:%H:%M})" if exact and c0 >= since - 60
                     else f"🔒 예약 페이지가 닫혀 있어요 ({t0:%H:%M}부터)")
-        self.log(f"{head} → 알림을 보내요. 기록으로 보면 {lo:%H:%M}~{hi:%H:%M}쯤 다시 열려요.")
-        telegram_bg(f"{head}. 기록으로 보면 {lo:%H:%M}~{hi:%H:%M}쯤 다시 열려요. "
-                    "풍뎅이는 켜 둔 채 기다려요.", self.log)
+        nxt = (f"기록으로 보면 {lo:%H:%M}~{hi:%H:%M}쯤 다시 열려요." if hi.timestamp() > time.time()
+               else "평소보다 오래 닫혀 있어서 언제 열릴지는 몰라요.")
+        self.log(f"{head} → 알림을 보내요. {nxt}")
+        telegram_bg(f"{head}. {nxt} 풍뎅이는 켜 둔 채 기다려요.", self.log)
 
     def tell_opened(self):
         """닫힘 알림을 보낸 뒤 다시 열리면 한 번 알리고 기록한다 (열릴 때 쌓인 취소표가 풀릴 수 있어서)."""
