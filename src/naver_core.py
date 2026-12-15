@@ -932,6 +932,23 @@ PROBE_JS = r"""async (a) => {
   }
   return out;
 }"""
+# 12/16 가원 님: 틀이 없는 PC(회사 PC·친구)도 조회는 되게 → 시간 목록 요청은 개인 값이 없어서(업체·상품 번호와 질의문뿐) 코드에 넣어 둔다
+HOURLY_HEADERS = {"x-booking-client-device": "pc", "accept": "*/*", "content-type": "application/json", "x-booking-client-environment": "pc_web", "x-booking-is-pc-map": "false", "x-booking-web-version": "261211-1557", "x-booking-is-naver-map-inapp-browser": "false", "x-booking-client-os": "windows"}
+HOURLY_QUERY = "query hourlySchedule($scheduleParams: ScheduleParams) {\n  schedule(input: $scheduleParams) {\n    bizItemSchedule {\n      hourly {\n        id\n        name\n        slotId\n        scheduleId\n        detailScheduleId\n        unitStartDateTime\n        unitStartTime\n        unitBookingCount\n        unitStock\n        bookingCount\n        occupiedBookingCount\n        stock\n        isBusinessDay\n        isSaleDay\n        isUnitSaleDay\n        isUnitBusinessDay\n        isHoliday\n        duration\n        desc\n        minBookingCount\n        maxBookingCount\n        saleStartDateTime\n        saleEndDateTime\n        seatGroups {\n          color\n          maxPrice\n          name\n          remainStock\n          __typename\n        }\n        prices {\n          groupName\n          isDefault\n          price\n          priceId\n          scheduleId\n          priceTypeCode\n          name\n          normalPrice\n          desc\n          order\n          groupOrder\n          slotId\n          agencyKey\n          bookingCount\n          isImp\n          golfSlotType\n          saleStartDateTime\n          saleEndDateTime\n          __typename\n        }\n        __typename\n      }\n      __typename\n    }\n    __typename\n  }\n}"
+ITEM_URL_RE = re.compile(r"/booking/(\d+)/bizes/(\d+)/items/(\d+)")
+
+
+def hourly_default(url):
+    """예약 주소에서 업체·상품 번호를 읽어 시간 목록(hourlySchedule) 요청을 만든다. 주소가 다르면 None."""
+    m = ITEM_URL_RE.search(url or "")
+    if not m:
+        return None
+    return {"url": "/graphql?opName=hourlySchedule", "headers": dict(HOURLY_HEADERS),
+            "body": {"operationName": "hourlySchedule", "query": HOURLY_QUERY,
+                     "variables": {"scheduleParams": {"businessId": m.group(2), "bizItemId": m.group(3), "businessTypeId": int(m.group(1)),
+                                                      "startDateTime": "", "endDateTime": ""}}}}
+
+
 CLOSED_TELL_SEC = 20                  # 이만큼 넘게 막혀 있어야 '닫혔어요' 알림 (잠깐 깜빡인 것은 알리지 않음)
 TICKET_RE = re.compile(r"대기열\s*입장\s*정보가\s*유효하지|순번을\s*다시\s*받아\s*주세요")
 REQUEUE_RE = re.compile(r"순번\s*다시\s*받기")
@@ -5635,15 +5652,16 @@ class Worker(threading.Thread):
     async def closed_probe(self, name, page, cfg):
         """예약 페이지가 닫혀 있을 때 시간 목록(hourlySchedule)을 한 번 물어 답을 기록에 남긴다 (실행마다 한 번, 조회만)."""
         tpl = getattr(self, "fire_tpl", None) or self.fire_load()
-        if not tpl:
-            self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 이 PC엔 저장해 둔 요청 틀이 없어서 못 물어봤어요.")
+        hourly = tpl["hourly"] if tpl else hourly_default(cfg.get("url") or "")
+        if not hourly:
+            self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 예약 주소에서 상품 번호를 못 읽어서 못 물어봤어요.")
             return
         today, dates = datetime.date.today(), []
         for m, d in (cfg.get("days") or [])[:4]:
             m = m or today.month
             dates.append(f"{today.year + (1 if m < today.month else 0):04d}-{int(m):02d}-{int(d):02d}")
         try:
-            res = await asyncio.wait_for(page.evaluate(PROBE_JS, {"hourly": tpl["hourly"], "dates": dates}), 12)
+            res = await asyncio.wait_for(page.evaluate(PROBE_JS, {"hourly": hourly, "dates": dates}), 12)
         except Exception as e:
             self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 못 물어봤어요 ({type(e).__name__}).")
             return
