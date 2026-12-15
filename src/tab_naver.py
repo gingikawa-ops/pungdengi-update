@@ -84,6 +84,9 @@ class NaverTab(ttk.Frame):
         self.salvo = tk.BooleanVar(value=s.get("naver_salvo", True) is not False)
         core.FIRE_SALVO = False     # 12/15 02:38: 네이버가 동시 요청을 'Duplicated'로 거절 → 항상 끔 (체크박스 없앰)
         self.catch_sec = tk.StringVar(value="0.5" if cs0 in ("5", "5.0") else cs0)
+        # 12/16 가원 님: 시간 목록 직접 지켜보기(방법 B)는 체크박스로, 처음엔 꺼 둠 (실제 네이버에서 미확인)
+        self.hwatch = tk.BooleanVar(value=s.get("naver_hwatch", False) is True)
+        core.HOURLY_WATCH = bool(self.hwatch.get())
         U.field(g, 0, "예약 페이지", self.url, width=46)
         # 오픈 날짜: 달력에서 고르기 (12/14 가원 님)
         ttk.Label(g, text="오픈 날짜", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=5)
@@ -148,6 +151,8 @@ class NaverTab(ttk.Frame):
         ttk.Spinbox(row, textvariable=self.catch_sec, from_=core.CATCH_MIN_SEC, to=600, increment=0.5,
                     width=5).pack(side="left", padx=4)
         ttk.Label(row, text="초마다", style="CardSub.TLabel").pack(side="left")
+        ttk.Checkbutton(r, text="시간 목록 직접 지켜보기 (시험)", variable=self.hwatch, style="Card.TCheckbutton",
+                        command=self.set_hwatch).pack(anchor="w", pady=(0, 2))
         for b in (self.btn_catch_login, self.btn_catch, self.btn_stop):
             b.pack(fill="x", pady=3)
         self.catch_hint = ttk.Label(r, text="", style="CardSub.TLabel", wraplength=220, justify="left")
@@ -501,6 +506,13 @@ class NaverTab(ttk.Frame):
             self.worker = core.Worker(self)
             self.worker.start()
 
+    def set_hwatch(self):
+        """시간 목록 직접 지켜보기 켬/끔. 살피는 중에도 바로 바뀐다."""
+        core.HOURLY_WATCH = bool(self.hwatch.get())
+        self.save()
+        self.log.add("시간 목록 직접 지켜보기를 " + ("켰어요 → 확인할 때마다 원하는 날짜의 시간 목록도 같이 보고, 빈 시간이 보이면 바로 보내요 (조회가 날짜 수만큼 늘어요)."
+                                          if core.HOURLY_WATCH else "껐어요 → 평소 방식으로만 해요."))
+
     def set_salvo(self):
         """한꺼번에 보내기 켬/끔. 살피는 중에도 바로 바뀐다 (끄면 '몇 시인지 묻고 보내기'로)."""
         core.FIRE_SALVO = False     # 12/15 02:38: 네이버가 동시 요청을 'Duplicated'로 거절 → 항상 끔 (체크박스 없앰)
@@ -510,7 +522,7 @@ class NaverTab(ttk.Frame):
 
     def save(self):
         self.app.settings.update(naver_url=core.clean_url(self.url.get()), naver_catch_sec=self.catch_sec.get().strip(), naver_date=self.date.get(),
-                                 naver_open_time=self.open_t.get().strip(), naver_auto=True, naver_salvo=bool(self.salvo.get()),
+                                 naver_open_time=self.open_t.get().strip(), naver_auto=True, naver_salvo=bool(self.salvo.get()), naver_hwatch=bool(self.hwatch.get()),
                                  naver_want_day=self.want_day.get(), naver_want_times=self.want_times.get(),
                                  naver_avail=self.avail.get(), naver_day_times=dict(self.day_times), naver_dt_v2=True,
                                  naver_submit=True)
