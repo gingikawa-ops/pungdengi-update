@@ -1,6 +1,6 @@
 {
- "version": "2026-12-16 08:08 9a38e0b",
- "commit": "84259dd0ca355f441d586530e5ae6ea6e41cedbb",
+ "version": "2026-12-16 08:13 db28510",
+ "commit": "d22d800bedf73d6602e90125ec358fc9ac79119f",
  "files": {
   "icon.ico": "12d74aba7d35b1da9318d36c3f6b5731a32bcaf9c81c6d3f1161a5fd0b1d086f",
   "src/app_main.py": "7a04cb9cd4f348923696bdd5e11b9f8b706079e04d14a70c69a23870c968432a",
@@ -20,7 +20,7 @@
   "src/snap.py": "8b749b95f4affef0b3f1f1c2e41ca94ec1d7ecd5e59d33ef2dc6cd2f97868ccc",
   "src/tab_cgv.py": "b3a50266cb76787b14a3df9ae7e24658000b540d3543c193b2acabac29575d90",
   "src/tab_mega.py": "de3e3d5bd1018a5446e4a587d4224dd9c93948f650f6efd0af993336cbabd429",
-  "src/tab_naver.py": "d418809eab1e29f0b9d83be31c4191f92b3800bd489b6facbd0a4aa4bfbe4338",
+  "src/tab_naver.py": "899ba52bca9874a3bc0d730b7aeb267f8ae90de8c45bdf45aedc35c683fbe3d4",
   "src/tab_popcon.py": "1e85ee68a3e2900f4354009a01b8c28a1fe00dcd4d2634e75ed9e59c38998870",
   "src/tab_rec.py": "aa4f0d6cfb5d57364e679c2be8514fa5a62d2ba4f19985be5b0954b377fe92f1",
   "src/telegram_setup.py": "67475b580cbd6f9ad2cb87d175724c801d4b99fe18dcee30fa3a63000d1192f9",
