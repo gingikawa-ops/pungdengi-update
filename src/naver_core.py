@@ -809,7 +809,7 @@ FIRE_RETRY_MS = 700                 # 시간 목록에 빈 시간이 아직 안 
 FIRE_TRIES = 3                      # 한 신호에 '마감'이면 다음 빈 시간으로 이어 보내는 횟수 (12/14 22:54: 23일·24일이 같이 열렸는데
                                     # 23일 '마감'에 2.7초를 쓰고 24일로 가서 둘 다 놓침 → 창 안에서 바로 다음 것으로)
 FIRE_JS = r"""async (a) => {
-  const T0 = performance.now(), out = {steps: [], tried: []};
+  const T0 = performance.now(), out = {steps: [], tried: [], wall0: Date.now()};
   const post = async (rq, body, ms) => { const c = new AbortController(), tm = setTimeout(() => c.abort(), ms);
     try { const r = await fetch(rq.url, {method: 'POST', headers: rq.headers, body: JSON.stringify(body), credentials: 'include', signal: c.signal});
       let j = null; try { j = await r.json(); } catch (e) {}
@@ -4909,6 +4909,7 @@ class Worker(threading.Thread):
                             and time.time() - last_full < SOFT_FULL_EVERY and name not in self.queued):
                         t = time.time()
                         sched = await self.soft_refresh(page, want_months)
+                        page._t_ref = time.time()
                         if sched is not None:
                             refresh_how, refresh_s = "가벼운", time.time() - t
                             ref["soft"], ref["soft_s"] = ref["soft"] + 1, ref["soft_s"] + refresh_s
@@ -5605,6 +5606,7 @@ class Worker(threading.Thread):
                           for t in ts if t not in day["skip"] and not c[t].get("free")]
             salvo = salvo[:FIRE_SALVO_MAX]
         t0 = time.time()
+        t_ref = getattr(page, "_t_ref", 0)          # 가벼운 새로고침(일정 데이터)이 끝난 때 (12/16 방법 A: 0.4초가 어디에 쓰이는지)
         try:
             r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"], "tries": FIRE_TRIES, "retry_ms": retry_ms, "salvo": salvo}), 8)
         except Exception as e:
@@ -5639,7 +5641,10 @@ class Worker(threading.Thread):
                 f"안 됨 ({', '.join(codes) or r.get('err') or '응답 모양이 다름'}, 상태 {r.get('status')})" if sl else
                 "보낼 시간을 못 찾음 (" + "; ".join(r.get("steps") or []) [:200] + (r.get("err") or "") + ")")
         self.log(f"{name}: ⚡ (바로 보내기) {r.get('label') or ', '.join(x['date'] for x in days)} → {what} · "
-                 f"신호 뒤 {t0 - t_sig:.2f}초에 시작, 시간 목록 {r.get('hourly_ms')}ms"
+                 f"신호 뒤 {t0 - t_sig:.2f}초에 시작"
+                 + (f"(일정 받기 {t_ref - t_sig:.2f} + 준비 {t0 - t_ref:.2f}"
+                    + (f" + 창 안 시작 {r['wall0'] / 1000 - t0:.2f}" if r.get("wall0") else "") + ")" if t_sig <= t_ref <= t0 else "")
+                 + f", 시간 목록 {r.get('hourly_ms')}ms"
                  + (f" (다시 받기 {r.get('rounds')}번, {r.get('found_ms')}ms)" if (r.get('rounds') or 1) > 1 else "")
                  + (f" · 시간 목록 응답들: {', '.join(r.get('trace') or [])}" if not sl else "")
                  + (f", 요청 보냄 +{r.get('sent_ms')}ms, 응답 {r.get('ms')}ms" if sl else ""))
@@ -5741,6 +5746,7 @@ class Worker(threading.Thread):
                 continue                        # 답을 못 받은 날은 그대로 둔다 (없어졌다고 보지 않음)
             got = True
             now_free = {x.split(" ")[0]: x.split(" ")[1] for x in o["free"]}
+            # (12/16 00:59 가원 님: 설정한 날짜의 빈 시간은 설정 안 한 시간도 다 보이게)
             old = self.closed_seen.get(o["d"], {})
             for t, left in now_free.items():
                 allfree.append(f"{md} {lab(t)}({left})")
