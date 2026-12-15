@@ -479,6 +479,15 @@ ERR_TRIES = 3             # [다음] 뒤 오류 안내가 뜨면 [확인] 뒤 �
 ERR_TRIES_FINAL = 6       # [동의하고 예약하기] 뒤 오류 안내 → 다시 누르는 횟수 (넘으면 날짜 화면부터 다시)
 
 
+
+def fire_won(page):
+    """바로 보낸 요청이 이미 예약됐는가 (끝났고 예약 번호가 있음)."""
+    t = getattr(page, "_fire", None)
+    try:
+        return bool(t is not None and t.done() and not t.cancelled() and (t.result() or {}).get("bookingId"))
+    except Exception:
+        return False
+
 class SiteError(Exception):
     """사이트가 '일시적인 오류' 안내를 계속 띄움 (마감과 다름: 그 시간은 아직 남아 있을 수 있다)."""
 # 입구 화면은 리액트 화면이라 [예약하기] 단추가 HTML 다음에 데이터를 받아 그려질 수 있다. 붐벼서 그게 0.5초 넘게 걸리면
@@ -4569,8 +4578,10 @@ class Worker(threading.Thread):
                     fresh = [k for k, v in seen_left.items() if v > forced_left.get(k, 0)] if only else []
                     # 단, 화면 안 일정 다시 부르기(Apollo)였으면 화면이 이미 새 데이터라 그 자리에서 바로 찾는다 ('2번', 12/14)
                     # 35차: 새 빈자리 신호 → 화면에서 찾는 것과 함께, 그 날짜의 시간 번호를 받아 예약 요청을 바로 보낸다 (틀이 있을 때)
+                    # 12/16 06:57 실제: 지켜보기가 이미 예약했는데(✅) 같은 차례에 늦게 온 일정 신호가 새 바로 보내기로 그 결과를
+                    # 덮어써서(Duplicated) 완료 알림 없이 계속 돌았다 → 된 결과가 있으면 새로 보내지 않고 아래에서 마무리한다
                     if (fresh and not open_mode and (getattr(page, "_fire", None) is None or page._fire.done())
-                            and self.fire_ready(page)):
+                            and not fire_won(page) and self.fire_ready(page)):
                         page._fire_given = False
                         page._fire = asyncio.ensure_future(self.fire_direct(name, page, cfg, list(fresh), cycle_at))
                     elif (fresh and not open_mode and getattr(page, "_fire_given", False) and getattr(page, "_fire", None) is not None
