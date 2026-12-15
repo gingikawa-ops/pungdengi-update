@@ -672,9 +672,9 @@ def page_events(now=None):
     return ev
 
 
-def page_last_close(now, keep=24 * 3600):
+def page_last_close(now, keep=72 * 3600):
     """(정확히 본 마지막 닫힘, 그 뒤 닫힌 걸 처음 본 때). 열림 기록이 그 뒤에 없을 때만. 방금 켜서 본 닫힘(정확하지 않음)은
-    새로 닫힌 증거가 아니라서 그 앞의 정확한 닫힘을 찾아 올라간다. keep(하루)보다 오래됐으면 모른다고 본다."""
+    새로 닫힌 증거가 아니라서 그 앞의 정확한 닫힘을 찾아 올라간다. keep(사흘)보다 오래됐으면 모른다고 본다."""
     known = seen = None
     for c, cex, o, _ in reversed(page_events(now)):
         if o is not None or c is None:
@@ -770,9 +770,14 @@ def page_pattern(now=None):
     dur = lambda m: f"{int(m // 60)}시간" + (f" {f(m % 60)}분" if f(m % 60) else "")
     lines = [f"열림  2·6·10·14·18·22시 +{f(st['olo'])}~{f(st['ohi'])}분 (보통 +{f(st['omed'])}분)",
              f"닫힘  열리고 약 {st['umed'] / 60:.0f}시간 뒤 ({dur(st['ulo'])}~{dur(st['uhi'])})"]
-    if st["closed"]:
-        lo, hi = page_next_open(st["closed"], st)
-        lines.append(f"지금  {hm(st['closed'])}부터 닫힘 → {hm(lo)}~{hm(hi)}쯤 열릴 듯")
+    live = _PAGE.get("live")              # 지금 이 실행이 닫힌 걸 보고 있는 중 (오래 닫혀 있어도 '닫힘'으로 보이게)
+    if st["closed"] or live:
+        # 12/15 23:41 가원 님: 켠 때(23:41)가 아니라 진짜 닫힌 때(04:54)를 써야 한다 → 정확히 본 마지막 닫힘을 쓴다
+        c0 = page_last_close(now)[0] or st["closed"] or live
+        lo, hi = page_next_open(c0, st)
+        dc = datetime.datetime.fromtimestamp(c0)
+        day = "" if dc.date() == datetime.date.fromtimestamp(now) else f"{dc.month}/{dc.day} "
+        lines.append(f"지금  {day}{hm(c0)}부터 닫힘 → " + (f"{hm(lo)}~{hm(hi)}쯤 열릴 듯" if hi > now else "언제 열릴지 몰라요 (평소보다 김)"))
     elif st["opened"] and now - st["opened"] < st["uhi"] * 60:
         lo, hi = page_next_close(st["opened"], st)
         lines.append(f"지금  {hm(st['opened'])}에 열림 → {hm(lo)}~{hm(hi)}쯤 닫힐 듯")
@@ -3044,6 +3049,7 @@ class Worker(threading.Thread):
         if self.page_closed_at is not None or since < self.page_open_at or time.time() - since < CLOSED_TELL_SEC:
             return
         self.page_closed_at = since
+        _PAGE["live"] = since
         # 바로 전까지 30초 넘게 열린 걸 봤으면 닫힌 시각이 정확 (켠 직후 남아 있던 예전 화면은 아님)
         exact = (self.page_ok_at is not None and since - self.page_ok_at < 120
                  and self.page_ok_at - self.page_ok_from >= 30)
@@ -3083,8 +3089,9 @@ class Worker(threading.Thread):
         """닫힘 알림을 보낸 뒤 다시 열리면 한 번 알리고 기록한다 (열릴 때 쌓인 취소표가 풀릴 수 있어서)."""
         if self.page_closed_at is None:
             return
-        c0 = page_stats()["closed"] or self.page_closed_at
         now = time.time()
+        c0 = page_last_close(now)[0] or page_stats()["closed"] or self.page_closed_at
+        _PAGE["live"] = None
         page_note("opened", now, True)
         mins = (now - c0) / 60
         self.page_closed_at, self.page_open_at = None, now
