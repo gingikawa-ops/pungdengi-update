@@ -4432,6 +4432,12 @@ class Worker(threading.Thread):
                         page._fire = None
                         if rf and rf.get("tried") and not rf.get("closed"):
                             self.reopen_fire_off = True
+                # 12/16 00:37 가원 님: 닫힌 동안 본 빈자리가 열렸을 때 진짜인지 확인 (속도에 지장 없게 요청은 더 안 보냄).
+                # 마지막으로 본 목록을 한 줄 적어 두고, 이어지는 평소 기록(🔔 빈자리 발견·🎉·마감)과 견줘 본다.
+                fr = _PAGE.get("free")
+                if fr and getattr(self, "closed_seen", None):
+                    self.log(f"{name}: (확인용) 닫힌 동안 마지막으로 본 빈 시간 ({datetime.datetime.fromtimestamp(fr[0]):%H:%M:%S} 조회): "
+                             + (", ".join(fr[1][:12]) if fr[1] else "없음") + " → 열린 뒤 실제로 잡히는지는 아래 기록으로 확인")
                 self.closed_seen = None
                 if not won and not open_mode and ((te is not None and time.time() > te) or (te is None and time.time() - blocked_since >= 60)):
                     await self.goto_gate(name, page, "다시 열림")
