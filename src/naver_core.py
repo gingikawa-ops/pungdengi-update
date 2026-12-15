@@ -4397,9 +4397,6 @@ class Worker(threading.Thread):
                              f"(기록으로 보면 {lo:%H:%M}~{hi:%H:%M}쯤 다시 열릴 것 같아요)")
                     await self.snapshot(name, page, "막힘")
                 self.tell_closed(blocked_since)
-                if self.page_closed_at is not None and time.time() - getattr(self, "closed_probe_at", 0) >= CLOSED_PROBE_SEC:
-                    self.closed_probe_at = time.time()
-                    await self.closed_probe(name, page, cfg)
             else:
                 self.saw_open(page)
             # 12/15 06:13 실제: 새로고침이 실패(이동이 끊김)한 직후 주소가 잠깐 예약 주소라서 '풀렸어요'·🔓 알림이 잘못 나갔다(실제론 닫힘)
@@ -4849,6 +4846,13 @@ class Worker(threading.Thread):
             # N초는 '새로고침 시작 ~ 다음 새로고침 시작' 간격 (확인에 걸린 시간도 포함). ±10% 흔들림
             # 막혀 있어도 간격은 그대로: 네이버가 무작위로 막았다 푸는 것이라 계속 빨리 다시 연다 (사용자 판단, 2026-12-01)
             # 오픈런은 흔들림을 ±3%로 줄여 창끼리 엇갈린 차례(0.33초 간격)가 오래 유지되게 한다
+            # 12/16 00:43 가원 님: 닫힌 동안 조회 때문에 다시 열림을 아예 안 늦게 → 기다리지 않고 뒤에서 돌린다. 방금 다시 연 직후(다음
+            # 다시 열기까지 쉬는 틈)에 시작하고, 다음 다시 열기는 조회가 끝났든 말든 제때 한다(끊기면 다음 차례에 다시, 3번까지).
+            if (blocked_since is not None and self.page_closed_at is not None and blocked_page(page.url)
+                    and time.time() - getattr(self, "closed_probe_at", 0) >= CLOSED_PROBE_SEC
+                    and (getattr(self, "closed_probe_task", None) is None or self.closed_probe_task.done())):
+                self.closed_probe_at = time.time()
+                self.closed_probe_task = asyncio.ensure_future(self.closed_probe(name, page, cfg))
             gap = OPEN_FAST_RELOAD if (open_mode and cycle_at < fast_until) else interval
             if not open_mode and getattr(page, "_last_direct", False):
                 # 12/14 팝콘 방식: 바로 부르기는 확인 1번에 요청 1개(달 넘기기는 2개) → 같은 부담으로 2배 자주 확인
@@ -5707,9 +5711,18 @@ class Worker(threading.Thread):
             res = await asyncio.wait_for(page.evaluate(PROBE_JS, {"hourly": hourly, "dates": dates, "ms": CLOSED_PROBE_MS}),
                                          CLOSED_PROBE_MS / 1000 + 0.3)
         except Exception as e:
+            # 다시 열기와 겹쳐 끊긴 것 → 다음 차례에 바로 다시 (연달아 3번까지만, 그 뒤엔 다음 주기에)
+            self.closed_probe_miss = getattr(self, "closed_probe_miss", 0) + 1
+            if self.closed_probe_miss <= 3:
+                self.closed_probe_at = 0
+            else:
+                self.closed_probe_miss = 0
+                if first:
+                    self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 못 물어봤어요 ({type(e).__name__}). 다음 주기에 다시 물어요.")
             if first:
-                self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 못 물어봤어요 ({type(e).__name__}). 1분 뒤 다시 물어요.")
+                self.closed_seen = None         # 처음 답을 아직 못 받음 → 다음에 받으면 '처음'으로 기록
             return
+        self.closed_probe_miss = 0
         fresh, allfree, got = [], [], False
         lab = lambda t: f"{'오전' if int(t[:2]) < 12 else '오후'} {int(t[:2]) if int(t[:2]) <= 12 else int(t[:2]) - 12}:{t[3:5]}"
         for o in res or []:
