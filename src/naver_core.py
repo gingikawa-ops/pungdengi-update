@@ -936,6 +936,8 @@ PROBE_JS = r"""async (a) => {
   }));
   return out.sort((x, y) => x.d < y.d ? -1 : 1);
 }"""
+REOPEN_FIRE = True                    # 다시 열리는 순간, 닫힌 동안 본 빈 시간에 바로 보내기 (틀이 있을 때만)
+REOPEN_FIRE_WAIT = 2.5                # 그 결과를 기다리는 최대 시간 (보통 0.7초). 넘으면 예전 길(입구)로
 CLOSED_PROBE_SEC = 60                 # 닫힌 동안 빈자리 조회 간격 (12/16 가원 님: 주기적으로 보고 새로 보이면 알림)
 CLOSED_PROBE_MS = 900                 # 조회 한 번이 다시 열어 보기를 붙잡는 최대 시간 (보통 0.14초) → 다시 열림을 늦추지 않게 짧게
 # 12/16 가원 님: 틀이 없는 PC(회사 PC·친구)도 조회는 되게 → 시간 목록 요청은 개인 값이 없어서(업체·상품 번호와 질의문뿐) 코드에 넣어 둔다
@@ -4408,7 +4410,29 @@ class Worker(threading.Thread):
                 # 12/14 18:38 실제: 다시 열린 예약 화면이 5초 뒤에야 입구로 넘어갔다(입장권이 없어서). 열릴 때는 쌓인 취소표가 한꺼번에
                 # 풀릴 수 있어 작은 오픈런 → 입장권이 끝났을(모를) 만큼 오래 막혔으면 기다리지 않고 바로 입구 주소로 간다
                 te = self.ticket_end.get(name)
-                if not open_mode and ((te is not None and time.time() > te) or (te is None and time.time() - blocked_since >= 60)):
+                # 12/16 가원 님: 닫힌 동안 본 빈 시간을 알고 있으면 열리는 순간 그 시간에 바로 보낸다 (입구·달력·시간 목록을 안 기다림).
+                # 입구로 옮기면 창 안 요청이 끊기므로 결과(보통 0.7초)를 보고 나서, 안 됐을 때만 예전처럼 입구로 간다.
+                # 실제 미확인: 입구를 안 지난 요청을 네이버가 받는지 → 마감 말고 다른 코드로 거절되면 이번 실행에선 다시 안 한다.
+                won = False
+                seen = sorted(d for d, v in (getattr(self, "closed_seen", None) or {}).items() if d != "_" and v)
+                if (REOPEN_FIRE and not open_mode and seen and not self.booked_by and self.caught is None
+                        and not getattr(self, "reopen_fire_off", False) and self.fire_ready(page)):
+                    # 12/16 가원 님: 설정한 시간 중 가장 빠른 타임이 먼저 → 빈자리를 본 날짜만이 아니라 원하는 날짜 전부의 시간 목록을
+                    # 지금 다시 받아(그 사이 더 이른 날에 풀렸을 수 있음) 날짜·시간 순서대로 보낸다
+                    today, dates = datetime.date.today(), []
+                    for m, d in (cfg.get("days") or [])[:8]:
+                        m = m or today.month
+                        dates.append(f"{today.year + (1 if m < today.month else 0):04d}-{int(m):02d}-{int(d):02d}")
+                    self.log(f"{name}: ⚡ 열리자마자 바로 보내요 (닫힌 동안 빈 시간을 봐 둠: {', '.join(x[5:] for x in seen)}). 원하는 날짜 전부를 다시 보고 가장 빠른 시간부터.")
+                    page._fire = asyncio.ensure_future(self.fire_direct(name, page, cfg, dates or seen, time.time(), 0))
+                    rf = await self.fire_result(page, REOPEN_FIRE_WAIT)
+                    won = bool(rf and rf.get("bookingId"))
+                    if not won:
+                        page._fire = None
+                        if rf and rf.get("tried") and not rf.get("closed"):
+                            self.reopen_fire_off = True
+                self.closed_seen = None
+                if not won and not open_mode and ((te is not None and time.time() > te) or (te is None and time.time() - blocked_since >= 60)):
                     await self.goto_gate(name, page, "다시 열림")
                 blocked_since = None
             try:
@@ -5707,8 +5731,8 @@ class Worker(threading.Thread):
             _PAGE["free"] = (time.time(), allfree)      # 서버시간 옆 '빈자리' 줄 (12/16 가원 님: 내가 볼 수 있게 적어 줘)
         if fresh:
             txt = ", ".join(fresh[:6]) + (" …" if len(fresh) > 6 else "")
-            self.log(f"👀 닫힌 동안 빈자리가 보여요: {txt} → 알림을 보내요. 페이지가 열리면 바로 잡아요.")
-            telegram_bg(f"👀 예약 페이지는 닫혀 있는데 빈자리가 보여요: {txt}. 페이지가 열리면 바로 잡아요.", self.log)
+            # 12/16 00:29 가원 님: 텔레그램·디스코드로는 보내지 말고 풍뎅이에만 적기 (기록 창 + 서버시간 옆 '빈자리' 줄)
+            self.log(f"👀 닫힌 동안 빈자리가 보여요: {txt}. 페이지가 열리면 바로 잡아요.")
 
     async def fire_warm(self, name, page, cfg):
         """원하는 날짜들의 시간 번호(slotId)와 지금 빈 시간을 창 안에서 받아 둔다 (한꺼번에 보내기용)."""
