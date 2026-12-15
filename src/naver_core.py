@@ -778,6 +778,10 @@ def page_pattern(now=None):
         dc = datetime.datetime.fromtimestamp(c0)
         day = "" if dc.date() == datetime.date.fromtimestamp(now) else f"{dc.month}/{dc.day} "
         lines.append(f"지금  {day}{hm(c0)}부터 닫힘 → " + (f"{hm(lo)}~{hm(hi)}쯤 열릴 듯" if hi > now else "언제 열릴지 몰라요 (평소보다 김)"))
+        fr = _PAGE.get("free")
+        if fr and now - fr[0] < 300:          # 닫힌 동안 조회한 빈 시간 (원하는 날짜만). 5분 넘게 못 받았으면 안 보인다
+            lines.append(f"빈자리  " + (", ".join(fr[1][:4]) + (f" 외 {len(fr[1]) - 4}개" if len(fr[1]) > 4 else "") if fr[1] else "없음")
+                         + f" · {hm(fr[0])} 조회 ({CLOSED_PROBE_SEC // 60}분마다)")
     elif st["opened"] and now - st["opened"] < st["uhi"] * 60:
         lo, hi = page_next_close(st["opened"], st)
         lines.append(f"지금  {hm(st['opened'])}에 열림 → {hm(lo)}~{hm(hi)}쯤 닫힐 듯")
@@ -915,10 +919,10 @@ WARM_JS = r"""async (a) => {
 # 답이 오는지·빈 시간이 있는지 기록에 남긴다 (조회뿐, 예약 요청은 안 보냄). 답 원문은 앞부분만 (개인 값 없는 응답).
 PROBE_JS = r"""async (a) => {
   const out = [];
-  for (const d of a.dates) {
+  await Promise.all(a.dates.map(async (d) => {
     const hb = JSON.parse(JSON.stringify(a.hourly.body)), sp = hb.variables.scheduleParams, t0 = performance.now();
     sp.startDateTime = d + 'T00:00:00+09:00'; sp.endDateTime = d + 'T00:00:00+09:00';
-    const c = new AbortController(), tm = setTimeout(() => c.abort(), 4000), o = {d};
+    const c = new AbortController(), tm = setTimeout(() => c.abort(), a.ms || 4000), o = {d};
     try { const r = await fetch(a.hourly.url + (a.hourly.url.includes('?') ? '&' : '?') + '_=' + Date.now(), {method: 'POST', headers: a.hourly.headers, body: JSON.stringify(hb), credentials: 'include', signal: c.signal});
       o.status = r.status; const tx = await r.text(); o.ms = Math.round(performance.now() - t0); o.head = tx.slice(0, 160);
       let j = {}; try { j = JSON.parse(tx); } catch (e) {}
@@ -929,9 +933,11 @@ PROBE_JS = r"""async (a) => {
         .map(h => String(h.unitStartTime || '').slice(11, 16) + ' ' + ((h.unitStock || 0) - (h.unitBookingCount || 0)));
     } catch (e) { o.err = String(e).slice(0, 80); } finally { clearTimeout(tm); }
     out.push(o);
-  }
-  return out;
+  }));
+  return out.sort((x, y) => x.d < y.d ? -1 : 1);
 }"""
+CLOSED_PROBE_SEC = 60                 # 닫힌 동안 빈자리 조회 간격 (12/16 가원 님: 주기적으로 보고 새로 보이면 알림)
+CLOSED_PROBE_MS = 900                 # 조회 한 번이 다시 열어 보기를 붙잡는 최대 시간 (보통 0.14초) → 다시 열림을 늦추지 않게 짧게
 # 12/16 가원 님: 틀이 없는 PC(회사 PC·친구)도 조회는 되게 → 시간 목록 요청은 개인 값이 없어서(업체·상품 번호와 질의문뿐) 코드에 넣어 둔다
 HOURLY_HEADERS = {"x-booking-client-device": "pc", "accept": "*/*", "content-type": "application/json", "x-booking-client-environment": "pc_web", "x-booking-is-pc-map": "false", "x-booking-web-version": "261211-1557", "x-booking-is-naver-map-inapp-browser": "false", "x-booking-client-os": "windows"}
 HOURLY_QUERY = "query hourlySchedule($scheduleParams: ScheduleParams) {\n  schedule(input: $scheduleParams) {\n    bizItemSchedule {\n      hourly {\n        id\n        name\n        slotId\n        scheduleId\n        detailScheduleId\n        unitStartDateTime\n        unitStartTime\n        unitBookingCount\n        unitStock\n        bookingCount\n        occupiedBookingCount\n        stock\n        isBusinessDay\n        isSaleDay\n        isUnitSaleDay\n        isUnitBusinessDay\n        isHoliday\n        duration\n        desc\n        minBookingCount\n        maxBookingCount\n        saleStartDateTime\n        saleEndDateTime\n        seatGroups {\n          color\n          maxPrice\n          name\n          remainStock\n          __typename\n        }\n        prices {\n          groupName\n          isDefault\n          price\n          priceId\n          scheduleId\n          priceTypeCode\n          name\n          normalPrice\n          desc\n          order\n          groupOrder\n          slotId\n          agencyKey\n          bookingCount\n          isImp\n          golfSlotType\n          saleStartDateTime\n          saleEndDateTime\n          __typename\n        }\n        __typename\n      }\n      __typename\n    }\n    __typename\n  }\n}"
@@ -4388,8 +4394,8 @@ class Worker(threading.Thread):
                              f"(기록으로 보면 {lo:%H:%M}~{hi:%H:%M}쯤 다시 열릴 것 같아요)")
                     await self.snapshot(name, page, "막힘")
                 self.tell_closed(blocked_since)
-                if self.page_closed_at is not None and not getattr(self, "closed_probed", False):
-                    self.closed_probed = True
+                if self.page_closed_at is not None and time.time() - getattr(self, "closed_probe_at", 0) >= CLOSED_PROBE_SEC:
+                    self.closed_probe_at = time.time()
                     await self.closed_probe(name, page, cfg)
             else:
                 self.saw_open(page)
@@ -5650,32 +5656,59 @@ class Worker(threading.Thread):
         return ("wait", None) if waiting else (None, None)
 
     async def closed_probe(self, name, page, cfg):
-        """예약 페이지가 닫혀 있을 때 시간 목록(hourlySchedule)을 한 번 물어 답을 기록에 남긴다 (실행마다 한 번, 조회만)."""
+        """예약 페이지가 닫혀 있을 때 시간 목록(hourlySchedule)을 물어본다 (조회만, CLOSED_PROBE_SEC마다, 창 여러 개라도 한 번씩).
+        12/16 00:12 실제: 닫혀 있어도 답이 온다(12/19 13:00 남은 1). 처음 한 번은 답을 그대로 기록하고, 그 뒤엔 빈 시간이 새로 보일 때만
+        기록·알림. 다시 열어 보기를 오래 붙잡지 않게 CLOSED_PROBE_MS 안에 끝낸다."""
         tpl = getattr(self, "fire_tpl", None) or self.fire_load()
         hourly = tpl["hourly"] if tpl else hourly_default(cfg.get("url") or "")
+        first = not getattr(self, "closed_seen", None)
+        if first:
+            self.closed_seen = {"_": True}
         if not hourly:
-            self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 예약 주소에서 상품 번호를 못 읽어서 못 물어봤어요.")
+            if first:
+                self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 예약 주소에서 상품 번호를 못 읽어서 못 물어봤어요.")
             return
         today, dates = datetime.date.today(), []
         for m, d in (cfg.get("days") or [])[:4]:
             m = m or today.month
             dates.append(f"{today.year + (1 if m < today.month else 0):04d}-{int(m):02d}-{int(d):02d}")
         try:
-            res = await asyncio.wait_for(page.evaluate(PROBE_JS, {"hourly": hourly, "dates": dates}), 12)
+            res = await asyncio.wait_for(page.evaluate(PROBE_JS, {"hourly": hourly, "dates": dates, "ms": CLOSED_PROBE_MS}),
+                                         CLOSED_PROBE_MS / 1000 + 0.3)
         except Exception as e:
-            self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 못 물어봤어요 ({type(e).__name__}).")
+            if first:
+                self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회: 못 물어봤어요 ({type(e).__name__}). 1분 뒤 다시 물어요.")
             return
+        fresh, allfree, got = [], [], False
+        lab = lambda t: f"{'오전' if int(t[:2]) < 12 else '오후'} {int(t[:2]) if int(t[:2]) <= 12 else int(t[:2]) - 12}:{t[3:5]}"
         for o in res or []:
             md = f"{int(o['d'][5:7])}/{int(o['d'][8:10])}"
-            if o.get("err"):
-                self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회 {md}: 요청이 안 갔어요 ({o['err']})")
-            elif o.get("n"):
-                free = ", ".join(o["free"][:8]) + (" …" if len(o["free"]) > 8 else "")
-                self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회 {md}: 답이 와요 (상태 {o.get('status')}, {o.get('ms')}ms) · "
-                         f"{o['n']}타임 중 빈 시간 {len(o['free'])}개" + (f" ({free})" if free else ""))
-            else:
-                self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회 {md}: 시간 목록이 안 와요 (상태 {o.get('status')}, {o.get('ms')}ms, "
-                         f"오류 {o.get('codes') or '없음'}) · 답 앞부분: {o.get('head')}")
+            if first:
+                if o.get("err"):
+                    self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회 {md}: 요청이 안 갔어요 ({o['err']})")
+                elif o.get("n"):
+                    free = ", ".join(o["free"][:8]) + (" …" if len(o["free"]) > 8 else "")
+                    self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회 {md}: 답이 와요 (상태 {o.get('status')}, {o.get('ms')}ms) · "
+                             f"{o['n']}타임 중 빈 시간 {len(o['free'])}개" + (f" ({free})" if free else ""))
+                else:
+                    self.log(f"{name}: (확인용) 닫힌 동안 빈자리 조회 {md}: 시간 목록이 안 와요 (상태 {o.get('status')}, {o.get('ms')}ms, "
+                             f"오류 {o.get('codes') or '없음'}) · 답 앞부분: {o.get('head')}")
+            if not o.get("n"):
+                continue                        # 답을 못 받은 날은 그대로 둔다 (없어졌다고 보지 않음)
+            got = True
+            now_free = {x.split(" ")[0]: x.split(" ")[1] for x in o["free"]}
+            old = self.closed_seen.get(o["d"], {})
+            for t, left in now_free.items():
+                allfree.append(f"{md} {lab(t)}({left})")
+                if t not in old:
+                    fresh.append(f"{md} {lab(t)} (남은 {left})")
+            self.closed_seen[o["d"]] = now_free
+        if got:
+            _PAGE["free"] = (time.time(), allfree)      # 서버시간 옆 '빈자리' 줄 (12/16 가원 님: 내가 볼 수 있게 적어 줘)
+        if fresh:
+            txt = ", ".join(fresh[:6]) + (" …" if len(fresh) > 6 else "")
+            self.log(f"👀 닫힌 동안 빈자리가 보여요: {txt} → 알림을 보내요. 페이지가 열리면 바로 잡아요.")
+            telegram_bg(f"👀 예약 페이지는 닫혀 있는데 빈자리가 보여요: {txt}. 페이지가 열리면 바로 잡아요.", self.log)
 
     async def fire_warm(self, name, page, cfg):
         """원하는 날짜들의 시간 번호(slotId)와 지금 빈 시간을 창 안에서 받아 둔다 (한꺼번에 보내기용)."""
