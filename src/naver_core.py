@@ -4851,6 +4851,15 @@ class Worker(threading.Thread):
                     avg = f", 화면 확인 평균 {check_sum / check_n:.2f}초" if check_n else ""
                     how = ", ".join(f"{label} {ref[k]}번(평균 {ref[k + '_s'] / ref[k]:.2f}초)"
                                     for k, label in (("soft", "가벼운 새로고침"), ("full", "전체 새로고침")) if ref[k])
+                    st = getattr(self, "watch_stat", None) if HOURLY_WATCH else None
+                    if st and (st["ok"] or st["bad"]):
+                        how += ((" · " if how else "") + f"지켜보기 조회 {st['ok']}번"
+                                + (f"(평균 {st['ms'] / st['ok']:.0f}ms, 가장 김 {st['max']:.0f}ms)" if st["ok"] else "")
+                                + (f", 실패 {st['bad']}번" if st["bad"] else ""))
+                        self.watch_stat = {"ok": 0, "bad": 0, "ms": 0.0, "max": 0.0}
+                    elif HOURLY_WATCH:
+                        how += (" · " if how else "") + ("지켜보기 꺼짐(조회 실패)" if getattr(self, "watch_off", False)
+                                                         else "지켜보기 조회 0번(틀이 없거나 쉬는 중)")
                     self.log(f"{name}: 아직 빈자리 없어요 (지금까지 {tries}번 확인{avg}"
                              + (f" · {how}" if how else "") + "). 계속 살펴요.")
                 check_sum, check_n = 0.0, 0
@@ -5753,7 +5762,9 @@ class Worker(threading.Thread):
             res = fut.result() or {}
         except BaseException:
             res = {}
+        st = self.__dict__.setdefault("watch_stat", {"ok": 0, "bad": 0, "ms": 0.0, "max": 0.0})   # 사후 기록용 (숫자만 셈, 요청·기다림 없음)
         if not any(res.get(d) for d in dates):
+            st["bad"] += 1
             self.watch_err = getattr(self, "watch_err", 0) + 1
             if self.watch_err == WATCH_ERR_MAX:
                 self.watch_off = True
@@ -5761,6 +5772,10 @@ class Worker(threading.Thread):
             return
         self.watch_err = 0
         self.watch_n = getattr(self, "watch_n", 0) + 1
+        ms = (time.time() - t_start) * 1000
+        st["ok"] += 1
+        st["ms"] += ms
+        st["max"] = max(st["max"], ms)
         if (not self.running.is_set() or self.booked_by or self.caught is not None or self.submitted or page.is_closed()
                 or (getattr(page, "_fire", None) is not None and not page._fire.done())):
             return
