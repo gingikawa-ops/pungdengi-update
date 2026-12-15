@@ -926,6 +926,55 @@ WARM_JS = r"""async (a) => {
 }"""
 # 12/15 23:48 가원 님: "예약페이지 막혀있는데 데이터로 취소표 풀린 거는 확인 가능해?" → 닫혀 있을 때 시간 목록을 한 번만 물어
 # 답이 오는지·빈 시간이 있는지 기록에 남긴다 (조회뿐, 예약 요청은 안 보냄). 답 원문은 앞부분만 (개인 값 없는 응답).
+# 42차(12/16): 지켜보기를 창 안에서 끝까지 한다. 시간 목록을 받고, 원하는 빈 시간이 있으면 프로그램으로 돌아오지 않고 그 자리에서
+# 예약 요청을 보낸다 (12/16 06:57 실제: 조회 시작 뒤 0.28초에 보냄 = 조회 약 0.12초 + 프로그램을 거치는 시간). 마감이면 다음 빈 시간으로.
+WATCH_JS = r"""async (a) => {
+  const T0 = performance.now(), res = {}, raw = {}, out = {res, wall0: Date.now()};
+  await Promise.all(a.days.map(async (day, i) => {
+    const d = day.date, hb = JSON.parse(JSON.stringify(a.hourly.body)), sp = hb.variables.scheduleParams;
+    sp.startDateTime = d + 'T00:00:00+09:00'; sp.endDateTime = d + 'T00:00:00+09:00';
+    const c = new AbortController(), tm = setTimeout(() => c.abort(), 2500);
+    try { const r = await fetch(a.hourly.url + (a.hourly.url.includes('?') ? '&' : '?') + '_=' + Date.now() + i, {method: 'POST', headers: a.hourly.headers, body: JSON.stringify(hb), credentials: 'include', signal: c.signal});
+      const j = await r.json(), bs = ((j.data || {}).schedule || {}).bizItemSchedule, hs = (bs && bs.hourly) || [];
+      res[d] = hs.filter(h => h.slotId && h.unitStartTime).map(h => ({t: String(h.unitStartTime).slice(11, 16), slotId: h.slotId,
+        iso: String(h.unitStartDateTime || '').replace(/(\.\d+)?Z$/, '.000Z'), price: (h.prices && h.prices[0]) || {},
+        free: (h.isSaleDay !== false && h.isUnitSaleDay !== false) ? Math.max(0, (h.unitStock || 0) - (h.unitBookingCount || 0)) : 0}));
+    } catch (e) {} finally { clearTimeout(tm); } }));
+  out.q_ms = Math.round(performance.now() - T0);
+  if (!a.submit) return out;
+  const cands = [];
+  for (const day of a.days) {                      // 날짜는 설정한 순서, 시간은 설정한 순서 (빈 것 중 가장 빠른 것부터)
+    const rows = res[day.date] || [], by = {}; rows.forEach(x => { by[x.t] = x; });
+    const ts = (day.times.length && !day.times.includes('*')) ? day.times : rows.map(x => x.t).sort();
+    for (const t of ts) { const x = by[t]; if (!x || !x.free) continue;
+      const lim = day.skip[t]; if (lim != null && x.free <= lim) continue;
+      cands.push({date: day.date, x}); } }
+  if (!cands.length) return out;
+  const f = {tried: [], steps: [], hourly_ms: out.q_ms}; out.fire = f;
+  for (const {date, x} of cands.slice(0, a.tries || 1)) {
+    const body = JSON.parse(JSON.stringify(a.submit.body)), inp = body.variables.input;
+    const tp = (inp.priceTypeJson && inp.priceTypeJson[0]) || {}, hp = x.price || {}, np = {};
+    for (const k of Object.keys(tp)) np[k] = (k in hp) ? hp[k] : tp[k];
+    np.bookingCount = 1; np.slotId = x.slotId;
+    inp.priceTypeJson = [np]; inp.slotId = x.slotId;
+    const mm = parseInt(x.t.slice(0, 2), 10) * 60 + parseInt(x.t.slice(3, 5), 10);
+    inp.startMinute = mm; inp.endMinute = mm; inp.startDate = date; inp.endDate = date;
+    inp.startDateTime = x.iso; inp.endDateTime = x.iso;
+    f.slot = {date, time: x.t};
+    if (f.sent_ms == null) f.sent_ms = Math.round(performance.now() - T0);
+    const ts = performance.now(), c = new AbortController(), tm = setTimeout(() => c.abort(), 2500);
+    let j = {}, st = 0;
+    try { const r = await fetch(a.submit.url, {method: 'POST', headers: a.submit.headers, body: JSON.stringify(body), credentials: 'include', signal: c.signal});
+      st = r.status; try { j = (await r.json()) || {}; } catch (e) {} }
+    catch (e) { f.err = String(e).slice(0, 80); f.ms = Math.round(performance.now() - ts); return out; } finally { clearTimeout(tm); }
+    f.ms = Math.round(performance.now() - ts); f.status = st;
+    f.errors = (j.errors || []).map(e => String((e.extensions && e.extensions.code) || e.message || '?').slice(0, 60));
+    f.bookingId = ((j.data || {}).submitBooking || {}).bookingId || null;
+    f.tried.push({date, time: x.t, free: x.free, ms: f.ms, code: f.bookingId ? 'OK' : (f.errors[0] || String(st))});
+    if (f.bookingId || !f.errors.includes('RT47')) return out;
+  }
+  return out;
+}"""
 PROBE_JS = r"""async (a) => {
   const out = [];
   await Promise.all(a.dates.map(async (d) => {
@@ -4571,6 +4620,8 @@ class Worker(threading.Thread):
                     # 가벼운 새로고침 데이터에서 원하는 날짜의 남은 수가 늘었으면(새 빈자리) 화면의 시간 목록은 묵은 것이라
                     # 거기서 찾지 않고 바로 아래에서 전체 새로고침한다 (예전: 묵은 화면을 0.2~2초 보고 나서 전체 새로고침)
                     seen_left = self.open_left(sched, cfg)
+                    for lbl in page.__dict__.pop("_watch_closed", None) or []:
+                        still_listed(lbl)       # 지켜보기가 보내 '마감'이던 자리(헛자리)는 남은 수가 더 늘 때만 새 빈자리로 본다
                     if (FIRE_SALVO and not open_mode and time.time() - getattr(self, "slot_cache_at", 0) > SLOT_WARM_SEC
                             and time.time() - getattr(self, "slot_warm_try", 0) > 5 and self.fire_ready(page)):
                         self.slot_warm_try = time.time()
@@ -4582,14 +4633,11 @@ class Worker(threading.Thread):
                     # 덮어써서(Duplicated) 완료 알림 없이 계속 돌았다 → 된 결과가 있으면 새로 보내지 않고 아래에서 마무리한다
                     if (fresh and not open_mode and (getattr(page, "_fire", None) is None or page._fire.done())
                             and not fire_won(page) and self.fire_ready(page)):
-                        page._fire_given = False
-                        page._fire = asyncio.ensure_future(self.fire_direct(name, page, cfg, list(fresh), cycle_at))
-                    elif (fresh and not open_mode and getattr(page, "_fire_given", False) and getattr(page, "_fire", None) is not None
-                          and not page._fire.done() and self.fire_ready(page)):
-                        # 41차 가짜 서버(t35): 지켜보기가 헛자리에 보내는 사이 다른 날 새 빈자리 신호가 오면 그 신호의 바로 보내기를
-                        # 건너뛰어 화면 누르기(2.3초)로 잡았다 → 지켜보기 결과가 '안 됨'이면 바로 이어서 평소 바로 보내기를 한다
-                        page._fire_given = False
-                        page._fire = asyncio.ensure_future(self.fire_chain(page._fire, name, page, cfg, list(fresh), cycle_at))
+                        w = getattr(page, "_watch", None)
+                        if w is not None and not w.done():      # 지켜보기가 조회·전송 중이면 그 결과를 먼저 보고 이어서 (겹쳐 보내지 않게)
+                            page._fire = asyncio.ensure_future(self.fire_after_watch(w, name, page, cfg, list(fresh), cycle_at))
+                        else:
+                            page._fire = asyncio.ensure_future(self.fire_direct(name, page, cfg, list(fresh), cycle_at))
                     in_place = bool(fresh) and getattr(page, "_last_apollo", False) and getattr(self, "apollo_times", None) is not False
                     if in_place:
                         t_ip = time.time()
@@ -4670,6 +4718,8 @@ class Worker(threading.Thread):
                     # 같은 상태로 계속 전체 새로고침만 하지 않게, 날짜별 '남은 수'가 늘었을 때만 한다.
                     # 예전엔 '열린 날짜 목록'이 바뀔 때만 해서, 원하지 않는 시간 하나가 이미 열려 있으면
                     # 그 날짜에 새 빈자리가 더 생겨도 5분마다 하는 전체 새로고침 때까지 못 봤다.
+                    for lbl in page.__dict__.pop("_watch_closed", None) or []:
+                        still_listed(lbl)       # (화면에서 찾는 사이 지켜보기가 '마감'을 받은 자리도 여기서 한 번 더)
                     left = self.open_left(sched, cfg)
                     grew = [k for k, v in left.items() if v > forced_left.get(k, 0)]
                     covered = sched_rows_months(sched)      # 이번 응답에 없는 달의 값은 그대로 둔다 (응답이 빠질 때 '늘었다'로 착각하지 않게)
@@ -4864,13 +4914,13 @@ class Worker(threading.Thread):
                                     for k, label in (("soft", "가벼운 새로고침"), ("full", "전체 새로고침")) if ref[k])
                     st = getattr(self, "watch_stat", None) if HOURLY_WATCH else None
                     if st and (st["ok"] or st["bad"]):
-                        how += ((" · " if how else "") + f"지켜보기 조회 {st['ok']}번"
+                        how += ((" · " if how else "") + f"직접 잡기 조회 {st['ok']}번"
                                 + (f"(평균 {st['ms'] / st['ok']:.0f}ms, 가장 김 {st['max']:.0f}ms)" if st["ok"] else "")
                                 + (f", 실패 {st['bad']}번" if st["bad"] else ""))
                         self.watch_stat = {"ok": 0, "bad": 0, "ms": 0.0, "max": 0.0}
                     elif HOURLY_WATCH:
-                        how += (" · " if how else "") + ("지켜보기 꺼짐(조회 실패)" if getattr(self, "watch_off", False)
-                                                         else "지켜보기 조회 0번(틀이 없거나 쉬는 중)")
+                        how += (" · " if how else "") + ("직접 잡기 꺼짐(조회 실패)" if getattr(self, "watch_off", False)
+                                                         else "직접 잡기 조회 0번(틀이 없거나 쉬는 중)")
                     self.log(f"{name}: 아직 빈자리 없어요 (지금까지 {tries}번 확인{avg}"
                              + (f" · {how}" if how else "") + "). 계속 살펴요.")
                 check_sum, check_n = 0.0, 0
@@ -4929,14 +4979,14 @@ class Worker(threading.Thread):
                 await asyncio.sleep(0.5)        # 보안문자를 사람이 푸는 중 → 새로고침하지 않고 기다린다
                 continue
             cycle_at = time.time()
-            if (HOURLY_WATCH and not open_mode and blocked_since is None and not getattr(self, "watch_off", False)
-                    and self.caught is None and not self.booked_by and name not in self.queued
-                    and "/items/" in page.url and "/request" not in page.url and waiting_kind(page.url) is None
-                    and (getattr(page, "_watch", None) is None or page._watch.done())
-                    and (getattr(page, "_fire", None) is None or page._fire.done())
-                    and cycle_at - getattr(page, "_watch_at", 0) >= interval * 0.9):
-                page._watch_at = cycle_at       # 설정한 확인 간격보다 자주 묻지 않는다 (요청 부담: 간격마다 날짜당 1개)
-                self.watch_start(name, page, cfg)
+            # 42차: 지켜보기는 새로고침 차례와 따로 제 박자(설정 간격)로 돈다. 12/16 06:57 실제처럼 일정 응답이 0.7초씩 걸리는
+            # 차례에도 쉬지 않게. 여기선 조건이 맞는데 안 돌고 있으면 켜기만 한다 (요청 수는 그대로: 간격마다 날짜당 1개)
+            watch_ok = lambda: (HOURLY_WATCH and not open_mode and blocked_since is None and not getattr(self, "watch_off", False)
+                                and self.running.is_set() and self.caught is None and not self.booked_by and name not in self.queued
+                                and not page.is_closed() and "/items/" in page.url and "/request" not in page.url
+                                and waiting_kind(page.url) is None)
+            if watch_ok() and (getattr(page, "_watch_loop", None) is None or page._watch_loop.done()):
+                page._watch_loop = asyncio.ensure_future(self.watch_loop(name, page, cfg, watch_ok, interval))
             sched = None
             same_screen = 0
             if getattr(page, "_gql", None) is not None:
@@ -5611,7 +5661,7 @@ class Worker(threading.Thread):
             return None
         return t
 
-    async def fire_direct(self, name, page, cfg, dates, t_sig, retry_ms=FIRE_RETRY_MS, given=None):
+    async def fire_direct(self, name, page, cfg, dates, t_sig, retry_ms=FIRE_RETRY_MS, given=None, done=None):
         """빈자리가 보인 날짜들의 시간 목록을 창 안에서 받아, 원하는 시간 하나에 예약 요청을 바로 보낸다. 결과 dict (못 보냈으면 slot 없음)."""
         tpl = self.fire_ready(page)
         if not tpl:
@@ -5649,10 +5699,14 @@ class Worker(threading.Thread):
             salvo = [given]
         t0 = time.time()
         t_ref = getattr(page, "_t_ref", 0)          # 가벼운 새로고침(일정 데이터)이 끝난 때 (12/16 방법 A: 0.4초가 어디에 쓰이는지)
-        try:
-            r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"], "tries": FIRE_TRIES, "retry_ms": retry_ms, "salvo": salvo}), 8)
-        except Exception as e:
-            r = {"err": f"{e.__class__.__name__}: {str(e)[:80]}", "steps": []}
+        if done is not None:            # 42차: 지켜보기가 창 안에서 이미 보낸 결과 → 여기선 기록·뒤처리만 한다
+            r, given = done, True
+        else:
+            try:
+                r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"],
+                                                                   "tries": FIRE_TRIES, "retry_ms": retry_ms, "salvo": salvo}), 8)
+            except Exception as e:
+                r = {"err": f"{e.__class__.__name__}: {str(e)[:80]}", "steps": []}
         r = r or {}
         if given:
             r.pop("salvo", None)        # 하나만 보낸 것 → 아래에서 평소 바로 보내기와 똑같이 다룬다
@@ -5686,15 +5740,20 @@ class Worker(threading.Thread):
                 "보낼 시간을 못 찾음 (" + "; ".join(r.get("steps") or []) [:200] + (r.get("err") or "") + ")")
         if given and r.get("closed"):
             # 지켜보기가 본 '빈 시간'이 마감(유령 자리 등) → 남은 수가 그때보다 늘기 전에는 지켜보기가 다시 보내지 않는다
-            self.__dict__.setdefault("watch_dead", {})[r.get("label")] = given.get("free", 1)
-        self.log(f"{name}: ⚡ (바로 보내기{' · 지켜보기' if given else ''}) {r.get('label') or ', '.join(x['date'] for x in days)} → {what} · "
-                 f"{'시간 목록에서 본 뒤' if given else '신호 뒤'} {t0 - t_sig:.2f}초에 시작"
+            dead = self.__dict__.setdefault("watch_dead", {})
+            for x in r.get("tried") or []:
+                if x.get("code") == "RT47":
+                    dead[lab(x)] = x.get("free") or (given.get("free", 1) if isinstance(given, dict) else 1)
+            page._watch_closed = list(getattr(page, "_watch_closed", [])) + list(r["closed"])
+        self.log(f"{name}: ⚡ (바로 보내기{' · 직접 잡기' if given else ''}) {r.get('label') or ', '.join(x['date'] for x in days)} → {what} · "
+                 + (f"시간 목록 조회 {r.get('hourly_ms')}ms → 본 뒤 +{(r.get('sent_ms') or 0) - (r.get('hourly_ms') or 0)}ms에 창 안에서 바로 보냄" if done is not None else
+                    f"{'시간 목록에서 본 뒤' if given else '신호 뒤'} {t0 - t_sig:.2f}초에 시작")
                  + (f"(일정 받기 {t_ref - t_sig:.2f} + 준비 {t0 - t_ref:.2f}"
                     + (f" + 창 안 시작 {r['wall0'] / 1000 - t0:.2f}" if r.get("wall0") else "") + ")" if t_sig <= t_ref <= t0 and not given else "")
-                 + f", 시간 목록 {r.get('hourly_ms')}ms"
+                 + (f", 시간 목록 {r.get('hourly_ms')}ms" if done is None else "")
                  + (f" (다시 받기 {r.get('rounds')}번, {r.get('found_ms')}ms)" if (r.get('rounds') or 1) > 1 else "")
                  + (f" · 시간 목록 응답들: {', '.join(r.get('trace') or [])}" if not sl else "")
-                 + (f", 요청 보냄 +{r.get('sent_ms')}ms, 응답 {r.get('ms')}ms" if sl else ""))
+                 + ((f", 요청 보냄 +{r.get('sent_ms')}ms" if done is None else "") + f", 응답 {r.get('ms')}ms" if sl else ""))
         if r.get("salvo") and not r.get("bookingId") and codes and all(c == "RT47" for c in codes):
             told = self.__dict__.setdefault("fire_gone_told", {})
             key = ",".join(x["date"][5:] for x in days)
@@ -5708,7 +5767,7 @@ class Worker(threading.Thread):
             if time.time() - told.get(key, 0) > 60:
                 told[key] = time.time()
                 telegram_bg(f"👀 {key.replace('-', '/')} 빈자리가 잠깐 보였는데 시간 목록에 뜨기 전에 사라졌어요 (다른 사람이 먼저). 계속 살펴요.", self.log)
-        if sl and not r.get("bookingId") and any(c != "RT47" for c in codes):
+        if sl and not r.get("bookingId") and any(c not in ("RT47", "Duplicated") for c in codes):
             self.fire_fails = getattr(self, "fire_fails", 0) + 1
             if self.fire_fails >= FIRE_FAIL_MAX:
                 self.fire_off = True
@@ -5742,77 +5801,90 @@ class Worker(threading.Thread):
             return "unknown", None      # 모르는 모양의 응답 → 화면으로 판단
         return ("wait", None) if waiting else (None, None)
 
-    async def fire_chain(self, prev, name, page, cfg, dates, t_sig):
-        """앞서 보낸 것(지켜보기)이 됐으면 그 결과를, 안 됐으면 이어서 평소 바로 보내기를 한 결과를 돌려준다."""
+    async def fire_after_watch(self, watch, name, page, cfg, dates, t_sig):
+        """새 빈자리 신호가 왔는데 지켜보기가 조회·전송 중 → 그 결과를 먼저 본다(대개 이미 끝남). 됐으면 그 결과,
+        안 됐거나 보낸 게 없으면 이어서 평소 바로 보내기. (한 계정의 동시 요청은 네이버가 'Duplicated'로 거절하므로 겹쳐 보내지 않는다)"""
         try:
-            r = await asyncio.wait_for(asyncio.shield(prev), 3)
+            r = await asyncio.wait_for(asyncio.shield(watch), 4)
         except Exception:
             r = None
         if r and r.get("bookingId"):
             return r
-        return await self.fire_direct(name, page, cfg, dates, t_sig)
+        r2 = await self.fire_direct(name, page, cfg, dates, t_sig)
+        if r and r2 is not None and r.get("closed"):
+            r2["closed"] = list(r2.get("closed") or []) + [x for x in r["closed"] if x not in (r2.get("closed") or [])]
+        return r2 if r2 is not None else r
 
-    def watch_start(self, name, page, cfg):
-        """41차: 원하는 날짜의 시간 목록을 뒤에서 받기 시작한다 (기다리지 않음). 답이 오면 watch_done이 바로 보낸다."""
+    async def watch_loop(self, name, page, cfg, ok, interval):
+        """지켜보기를 설정 간격마다 한 번씩 돌린다 (조건이 안 맞으면 끝남 → 본 흐름이 다시 켬). 보내는 중인 요청이 있으면 그 차례는 쉰다."""
+        while ok():
+            t = time.time()
+            if getattr(page, "_fire", None) is None or page._fire.done():
+                page._watch = asyncio.ensure_future(self.watch_run(name, page, cfg))
+                try:
+                    r = await page._watch
+                except BaseException:
+                    r = None
+                if r is not None and (r.get("bookingId") or not r.get("closed")):
+                    return                          # 됐거나 마감 아닌 답 → 본 흐름이 마무리한 뒤 조건이 맞으면 다시 켠다 (마감이면 계속 돈다)
+            await asyncio.sleep(max(0.05, interval - (time.time() - t)))
+
+    async def watch_run(self, name, page, cfg):
+        """41·42차 지켜보기 한 번: 원하는 날짜의 시간 목록을 창 안에서 받고, 원하는 빈 시간이 있으면 그 자리에서 바로 보낸다.
+        보낸 결과(dict)를 돌려주고 page._fire에도 둔다 (아래 본 흐름이 마무리). 보낸 게 없으면 None."""
         tpl = self.fire_ready(page)
         if not tpl:
-            return
-        today, dates = datetime.date.today(), []
+            return None
+        today, days = datetime.date.today(), []
+        bad, dead = getattr(self, "bad_slots", {}), self.__dict__.setdefault("watch_dead", {})
+        now = time.time()
         for m, d in (cfg.get("days") or [])[:8]:
             m = m or today.month
-            dates.append(f"{today.year + (1 if m < today.month else 0):04d}-{int(m):02d}-{int(d):02d}")
-        if not dates:
-            return
-        t = time.time()
-        page._watch = asyncio.ensure_future(asyncio.wait_for(page.evaluate(WARM_JS, {"hourly": tpl["hourly"], "dates": dates}), 3))
-        page._watch.add_done_callback(lambda f: self.watch_done(name, page, cfg, dates, f, t))
-
-    def watch_done(self, name, page, cfg, dates, fut, t_start):
-        """시간 목록 답이 왔다 → 원하는 빈 시간 가운데 가장 빠른 날짜·시간 하나에 바로 보낸다 (보내는 중인 게 없을 때만)."""
+            key = f"{today.year + (1 if m < today.month else 0):04d}-{int(m):02d}-{int(d):02d}"
+            pre = f"{int(m)}/{int(d)} "
+            skip = {hhmm_of(l[len(pre):]): 9999 for l, until in bad.items() if l.startswith(pre) and until > now}
+            skip.update({hhmm_of(l[len(pre):]): n for l, n in dead.items() if l.startswith(pre)})
+            days.append({"date": key, "times": [t for t in (hhmm_of(x) for x in (times_for(cfg, m, str(d)) or [])) if t],
+                         "skip": {k: v for k, v in skip.items() if k}})
+        if not days:
+            return None
+        t0 = time.time()
         try:
-            res = fut.result() or {}
+            out = await asyncio.wait_for(page.evaluate(WATCH_JS, {"hourly": tpl["hourly"], "submit": tpl["submit"], "days": days, "tries": FIRE_TRIES}), 12)
         except BaseException:
-            res = {}
-        st = self.__dict__.setdefault("watch_stat", {"ok": 0, "bad": 0, "ms": 0.0, "max": 0.0})   # 사후 기록용 (숫자만 셈, 요청·기다림 없음)
-        if not any(res.get(d) for d in dates):
+            out = None
+        out = out or {}
+        res = out.get("res") or {}
+        st = self.__dict__.setdefault("watch_stat", {"ok": 0, "bad": 0, "ms": 0.0, "max": 0.0})   # 사후 기록용 (숫자만 셈)
+        if not any(res.get(x["date"]) for x in days):
             st["bad"] += 1
             self.watch_err = getattr(self, "watch_err", 0) + 1
             if self.watch_err == WATCH_ERR_MAX:
                 self.watch_off = True
-                self.log(f"(지켜보기) 시간 목록 조회가 {WATCH_ERR_MAX}번 연달아 안 돼서 이번 실행에선 꺼요 → 평소 방식으로만 해요.")
-            return
+                self.log(f"(직접 잡기) 시간 목록 조회가 {WATCH_ERR_MAX}번 연달아 안 돼서 이번 실행에선 꺼요 → 평소 방식으로만 해요.")
+            return None
         self.watch_err = 0
         self.watch_n = getattr(self, "watch_n", 0) + 1
-        ms = (time.time() - t_start) * 1000
+        ms = out.get("q_ms") or (time.time() - t0) * 1000
         st["ok"] += 1
         st["ms"] += ms
         st["max"] = max(st["max"], ms)
-        if (not self.running.is_set() or self.booked_by or self.caught is not None or self.submitted or page.is_closed()
-                or (getattr(page, "_fire", None) is not None and not page._fire.done())):
-            return
-        bad, dead = getattr(self, "bad_slots", {}), self.__dict__.setdefault("watch_dead", {})
-        for key in dates:                        # 날짜는 설정한 순서, 시간은 설정한 순서 (가원 님: 빈 것 중 가장 빠른 것부터)
-            rows = {x["t"]: x for x in res.get(key) or []}
-            m, d = int(key[5:7]), int(key[8:10])
-            want = [hhmm_of(t) for t in (times_for(cfg, m, str(d)) or [])]
-            for t in ([x for x in want if x] or sorted(rows)):
-                x = rows.get(t)
-                if not x or not x.get("free"):
-                    continue
-                lbl = f"{m}/{d} {site_of(t)}"
-                if bad.get(lbl, 0) > time.time() or x["free"] <= dead.get(lbl, 0):
-                    continue
-                dead.pop(lbl, None)
-                slot = {"date": key, "time": t, "slotId": x["slotId"], "iso": x["iso"], "price": x.get("price") or {}, "free": x["free"]}
-                page._fire_given = True
-                page._fire = asyncio.ensure_future(self.fire_direct(name, page, cfg, [key], t_start, 0, given=slot))
-                return
-        for lbl in [k for k in dead if k.split(" ")[0] in {f"{int(k2[5:7])}/{int(k2[8:10])}" for k2 in dates}]:
+        for lbl in list(dead):                      # 헛자리가 목록에서 빠졌다 → 다음에 다시 뜨면 새 빈자리로 본다
             mm, dd = lbl.split(" ")[0].split("/")
-            x = {r["t"]: r for r in res.get(next((k for k in dates if int(k[5:7]) == int(mm) and int(k[8:10]) == int(dd)), ""), [])}
+            rows = next((res.get(x["date"]) for x in days if int(x["date"][5:7]) == int(mm) and int(x["date"][8:10]) == int(dd)), None)
             hh = hhmm_of(lbl.split(" ", 1)[1])
-            if hh in x and not x[hh].get("free"):
-                dead.pop(lbl, None)             # 그 자리가 목록에서 빠졌다 → 다음에 다시 뜨면 새 빈자리로 본다
+            if rows and any(r["t"] == hh and not r.get("free") for r in rows):
+                dead.pop(lbl, None)
+        if not out.get("fire"):
+            return None
+        f = out["fire"]
+        f["wall0"] = out.get("wall0")
+        r = await self.fire_direct(name, page, cfg, [x["date"] for x in days], t0, 0, done=f)
+        if r is not None and (getattr(page, "_fire", None) is None or (page._fire.done() and not fire_won(page))):
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(r)
+            page._fire = fut                        # 본 흐름이 다음 차례에 이 결과를 보고 마무리한다 (됐으면 🎉, 마감이면 건너뛰기)
+        return r
 
     async def closed_probe(self, name, page, cfg):
         """예약 페이지가 닫혀 있을 때 시간 목록(hourlySchedule)을 물어본다 (조회만, CLOSED_PROBE_SEC마다, 창 여러 개라도 한 번씩).

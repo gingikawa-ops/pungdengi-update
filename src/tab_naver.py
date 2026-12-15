@@ -151,7 +151,7 @@ class NaverTab(ttk.Frame):
         ttk.Spinbox(row, textvariable=self.catch_sec, from_=core.CATCH_MIN_SEC, to=600, increment=0.5,
                     width=5).pack(side="left", padx=4)
         ttk.Label(row, text="초마다", style="CardSub.TLabel").pack(side="left")
-        ttk.Checkbutton(r, text="시간 목록 직접 지켜보기 (시험)", variable=self.hwatch, style="Card.TCheckbutton",
+        ttk.Checkbutton(r, text="빈 시간 직접 잡기 (날짜 하나만 고를 때 사용 권장)", variable=self.hwatch, style="Card.TCheckbutton",
                         command=self.set_hwatch).pack(anchor="w", pady=(0, 2))
         for b in (self.btn_catch_login, self.btn_catch, self.btn_stop):
             b.pack(fill="x", pady=3)
@@ -507,10 +507,10 @@ class NaverTab(ttk.Frame):
             self.worker.start()
 
     def set_hwatch(self):
-        """시간 목록 직접 지켜보기 켬/끔. 살피는 중에도 바로 바뀐다."""
+        """빈 시간 직접 잡기(시간 목록 직접 지켜보기) 켬/끔. 살피는 중에도 바로 바뀐다."""
         core.HOURLY_WATCH = bool(self.hwatch.get())
         self.save()
-        self.log.add("시간 목록 직접 지켜보기를 " + ("켰어요 → 확인할 때마다 원하는 날짜의 시간 목록도 같이 보고, 빈 시간이 보이면 바로 보내요 (조회가 날짜 수만큼 늘어요)."
+        self.log.add("빈 시간 직접 잡기를 " + ("켰어요 → 원하는 날짜의 시간 목록을 직접 보고, 빈 시간이 보이면 바로 예약 요청을 보내요 (조회가 날짜 수만큼 늘어요)."
                                           if core.HOURLY_WATCH else "껐어요 → 평소 방식으로만 해요."))
 
     def set_salvo(self):
