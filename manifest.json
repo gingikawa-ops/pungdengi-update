@@ -1,9 +1,9 @@
 {
- "version": "2026-12-16 10:41 e28fee1",
- "commit": "d9c316c413331d2b2d38a3ececacaabb2d2ebcfe",
+ "version": "2026-12-16 11:15 3716406",
+ "commit": "ec109959abb9a0c1467b798d2afd5e1fef146bbd",
  "files": {
   "icon.ico": "12d74aba7d35b1da9318d36c3f6b5731a32bcaf9c81c6d3f1161a5fd0b1d086f",
-  "src/app_main.py": "7a04cb9cd4f348923696bdd5e11b9f8b706079e04d14a70c69a23870c968432a",
+  "src/app_main.py": "fe4cf318180eb05e015c8e1e301492524b726fa5ac427d4738ab1da5876440f8",
   "src/cgv_gui.py": "d2a2a20a7e68c3a8d9b753f3b33aca74ed7866bed626492ed1a8c0e2062c7bf6",
   "src/cgv_seats.json": "6efddbfaaeaf5e2a9626357f1fdb644fca8347cddb356efad77e72c6fa19fb44",
   "src/cgv_theaters.json": "0cab62597bf6b6855d0cc38189b7b6dffbc5c40422ba8f08de5648c24e75af16",
@@ -25,12 +25,27 @@
   "src/tab_rec.py": "aa4f0d6cfb5d57364e679c2be8514fa5a62d2ba4f19985be5b0954b377fe92f1",
   "src/telegram_setup.py": "67475b580cbd6f9ad2cb87d175724c801d4b99fe18dcee30fa3a63000d1192f9",
   "src/tg_send.py": "6d0687a1d77e6e5550a825339d321d677404e9ba6a2780c7819e01a0dddb052a",
-  "src/ui_common.py": "db7ac2c74b02b6ef689cb5d5bc19a10499811f5205078a97cbd01d357b3a0eb0",
+  "src/ui_common.py": "8114d90e0e2559bfc25a5874a521a749d43c182b2c4e33698be09bc1b13ff8f3",
   "src/디자인/sv_ttk_풍뎅이.png": "9c18f398ceacee37957d1d2c876684b31b29f166e31732bd6ad01f1cdebdecd7",
   "src/디자인/글꼴/OFL.txt": "b04538c9abec39a3db75108cf0af0fd9c77032fe8aa2cf38345b4d250e98e38e",
   "src/디자인/글꼴/Pretendard-Bold.otf": "2e91915fab54df71cc9598ebf608b2bdb54c6fe3c066ac61dff0bc44fca71cc7",
   "src/디자인/글꼴/Pretendard-Medium.otf": "d39e50e4bb52b4993b6a4eeb821a171254745bd824446af01e1f616b89fface0",
   "src/디자인/글꼴/Pretendard-Regular.otf": "3ffbacde6ab8411f1d2db54bb9b1f0b3ee2a738932033722cf0388c06aed1c93",
-  "src/디자인/글꼴/Pretendard-SemiBold.otf": "c89bc43027dc7cde5726e96223376f8eec09302b2fc1f8147fd5b57cfc376118"
+  "src/디자인/글꼴/Pretendard-SemiBold.otf": "c89bc43027dc7cde5726e96223376f8eec09302b2fc1f8147fd5b57cfc376118",
+  "src/디자인/풍뎅이_네이버/120.png": "fd93434e696e05a345aaa17fabf12061adb68828bd315554efbdfd777073dad9",
+  "src/디자인/풍뎅이_네이버/140.png": "61390898099d79b6adb27cb113e7d5aeeec5c7fab469b81fc8fa67d3e27fef43",
+  "src/디자인/풍뎅이_네이버/160.png": "5fe2f8b57cd7dcb11546308bc6c40af01fb57a26587ceacc17c2d7f223b7dd13",
+  "src/디자인/풍뎅이_네이버/180.png": "847e2a9be9af4a3cd788a940da0b25860ec6c6c3597930ac9be5ab9e0a02b9bf",
+  "src/디자인/풍뎅이_네이버/200.png": "94fe685833045d0fb80b5ffb80237e50fb2909b13f4764c2fbf5bbbba902321c",
+  "src/디자인/풍뎅이_네이버/220.png": "7f2432c8191a0e90b20947d9b65d7a0c6a9c878cbca0e4334e0529798cbd1b72",
+  "src/디자인/풍뎅이_네이버/240.png": "fcce2551ea67e9d8e40d305acf22b721aec32fdda54bf49940726a1762eeda05",
+  "src/디자인/풍뎅이_네이버/260.png": "96625520db0ec0547c0ce3b1c4cf16ec391e59c9a86baf9dfe9035e9aa89c5e4",
+  "src/디자인/풍뎅이_네이버/280.png": "ba9c0f4812469a63ab23fe31b95198f97c5411b026a247fac5024a007b4dd668",
+  "src/디자인/풍뎅이_네이버/300.png": "9f483d76f703a67f573fb0cae4f925ec36f625a5fcd5ce4222c82413d4f1d224",
+  "src/디자인/풍뎅이_네이버/320.png": "ba396ee959ddceb3caf2c0c10a46878496f2232a1312e05cfe37094b79777a26",
+  "src/디자인/풍뎅이_네이버/340.png": "469a4f21032c730e06d72ed9758dd28c3f4fd8870f7e387459b17f9fe9fe59e1",
+  "src/디자인/풍뎅이_네이버/360.png": "266a02564b4a25e9aff015dd44ec61f27f01abafac4eea9998077cb84f546050",
+  "src/디자인/풍뎅이_네이버/380.png": "ed3052211bc87977ad262335d6f19a79919fd18e4c104870e60bf2c6a20619c1",
+  "src/디자인/풍뎅이_네이버/400.png": "f72804e606eee100fdca2ed1b037d70ef325a185c393c1079fc86e528acfb257"
  }
 }
