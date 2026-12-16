@@ -650,11 +650,6 @@ class NaverTab(ttk.Frame):
                                             f"{core.CATCH_MIN_SEC:g}초로 맞출게요.")
             self.catch_sec.set(f"{core.CATCH_MIN_SEC:g}")
             sec = core.CATCH_MIN_SEC
-        if sec < core.CATCH_WARN_SEC:
-            # 12/16 가원 님: 0.1초까지 줄일 수 있게 (아주 잠깐만 쓸 것). 요청이 크게 늘어 시작할 때 한 번 묻는다
-            if not messagebox.askyesno("취소표 잡기", f"새로고침 간격이 {sec:g}초예요. 평소(0.5초)보다 네이버에 보내는 요청이 "
-                                                    f"약 {0.25 / max(sec, 0.01):.1f}배(직접 잡기 조회는 {0.5 / max(sec, 0.01):.0f}배)로 늘어요.\n오래 켜 두면 네이버가 막을 수 있어요.\n\n이대로 시작할까요?"):
-                return
         if "*" in cfg["times"] and not cfg["days"]:
             if not messagebox.askyesno("취소표 잡기", "원하는 날짜가 비어 있고 시간도 '아무거나'예요.\n"
                                                     "화면에 보이는 아무 시간이나 잡아요. 이대로 시작할까요?"):
