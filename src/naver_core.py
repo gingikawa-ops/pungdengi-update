@@ -159,9 +159,16 @@ def profile_logged_in(name):
             pass
 
 
+def limited_page(url):
+    """12/16 22:5x 회사 PC 실제: '지금은 서비스에 접속할 수 없습니다. 과다한 요청 시도로 접속을 제한하였습니다'
+    (booking.naver.com/error/too-many-requests). 예약 페이지 닫힘과 달리 우리가 너무 자주 두드려서 막힌 것 → 쉬어야 풀린다."""
+    return "/error/too-many-requests" in url
+
+
 def blocked_page(url):
-    """'운영하지 않는 예매 페이지' 오류 화면 (네이버가 잠깐 막아 둔 것). 새로고침으로는 안 풀리고 원래 주소로 다시 열어야 한다."""
-    return "booking.naver.com/error" in url
+    """'운영하지 않는 예매 페이지' 오류 화면 (네이버가 잠깐 막아 둔 것). 새로고침으로는 안 풀리고 원래 주소로 다시 열어야 한다.
+    '과다한 요청' 막힘(limited_page)은 닫힘이 아니다 (열림·닫힘 통계에도 넣지 않는다)."""
+    return "booking.naver.com/error" in url and not limited_page(url)
 
 
 def parse_days(day_text):
@@ -578,6 +585,9 @@ TICKET_LEFT_JS = r"""() => { const t = (document.body && document.body.textConte
   return m ? (+m[1]) * 60 : null; }"""
 TICKET_RENEW_AFTER = 1.2    # 남은 시간이 0이 된 뒤 이만큼 지나 새로 연다. 화면은 초 단위로 내림해 보여 주므로 실제 끝은 최대 1초 늦다
 #   (가짜 서버: 0.3초 뒤에 열었더니 아직 안 끝난 입장권이라 그대로 → 곧 끝난 입장권으로 눌러 실패)
+CLOSED_REOPEN_SEC = 1.0     # 예약 페이지가 닫힌('운영하지 않는') 동안 다시 열어 보는 간격 (12/16 깅이 결정)
+LIMIT_WAIT = 60             # '과다한 요청'으로 막히면 이만큼 아무 요청도 안 보내고 쉰 뒤 한 번 다시 연다. 또 막혀 있으면 두 배씩
+LIMIT_WAIT_MAX = 600        # (최대 10분). 12/16 실제: 막힌 채 8초마다 다시 열기를 20분 넘게 되풀이했다
 TICKET_FIRE = True          # 대기열 중에도 입장권 쿠키를 요청에 실어 바로 보낸다 (44차. 거절되면 그 실행에선 화면 누르기로 돌아감)
 TICKET_FIRE_BLOCK = 25 * 60  # 입장권 시계를 마지막으로 본 뒤 이만큼은 바로 보내기를 쉰다 (입장권 20분 + 다시 받는 틈)
 TICKET_READ_EVERY = 20      # 남은 시간을 다시 읽는 간격(초). 모를 때는 3초마다
@@ -3292,6 +3302,34 @@ class Worker(threading.Thread):
             self.log(f"{name}: (바로 보내기) 입장권을 못 읽었어요 ({e.__class__.__name__}) → 화면 누르기로 해요.")
             return False
 
+    async def limit_rest(self, name, page, start_url):
+        """네이버가 '과다한 요청'으로 막았다 → 이 실행의 모든 요청(새로고침·직접 잡기·바로 보내기·닫힌 동안 조회)을 멈추고 쉰 뒤
+        한 번만 다시 연다. 또 막혀 있으면 쉬는 시간을 두 배로 (LIMIT_WAIT → LIMIT_WAIT_MAX). 풀리면 원래대로."""
+        now = time.time()
+        last = getattr(self, "limit_last", 0)
+        self.limit_n = getattr(self, "limit_n", 0) + 1 if now - last < LIMIT_WAIT_MAX * 2 else 1
+        self.limit_last = now
+        wait = min(LIMIT_WAIT_MAX, LIMIT_WAIT * 2 ** (self.limit_n - 1))
+        self.limited_until = now + wait
+        if self.limit_n == 1:
+            await self.snapshot(name, page, "과다요청막힘")
+        msg = (f"⛔ 네이버가 '과다한 요청'으로 접속을 막았어요 ({self.limit_n}번째) → {dur(wait)} 동안 아무 요청도 안 보내고 쉰 뒤 "
+               f"다시 열어 봐요. 그동안은 취소표를 못 봐요.")
+        self.log(f"{name}: {msg}")
+        telegram_bg(msg, self.log)
+        while time.time() < self.limited_until and self.running.is_set() and not page.is_closed():
+            await asyncio.sleep(0.5)
+        if not self.running.is_set() or page.is_closed():
+            return
+        try:
+            await page.goto(start_url, wait_until="domcontentloaded", timeout=15000)
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+        if not limited_page(page.url):
+            self.log(f"{name}: ✅ '과다한 요청' 막힘이 풀렸어요 ({dur(time.time() - now)} 쉼). 다시 살펴요.")
+            telegram_bg("✅ 네이버 '과다한 요청' 막힘이 풀려서 다시 살펴요.", self.log)
+
     async def ticket_due(self, name, page):
         """입장권 남은 시간을 가끔 읽어 두고, 끝났으면 True (→ 찾지 말고 바로 새로 열어 순번을 다시 받는다)."""
         now = time.time()
@@ -4528,6 +4566,9 @@ class Worker(threading.Thread):
                     telegram_bg("❌ 오픈런에서 못 잡았어요. 취소표 잡기로 계속 살펴요.", self.log)
                 self.ui.q.put(("catching", name))
             start_url = fresh_url(base_url)     # 자정을 넘기면 지난 날짜(startDateTime)를 뺀다
+            if limited_page(page.url) and not open_mode:
+                await self.limit_rest(name, page, start_url)
+                continue
             if blocked_page(page.url):
                 if blocked_since is None:
                     blocked_since = time.time()
@@ -5023,6 +5064,10 @@ class Worker(threading.Thread):
                 self.closed_probe_at = time.time()
                 self.closed_probe_task = asyncio.ensure_future(self.closed_probe(name, page, cfg))
             gap = OPEN_FAST_RELOAD if (open_mode and cycle_at < fast_until) else interval
+            if blocked_since is not None and not open_mode:
+                # 12/16 23:10 깅이 결정: 닫힌 동안만 다시 열기를 1초에 한 번 (회사 PC가 2시간 닫힌 동안 47,000번 다시 열다가
+                # '과다한 요청'으로 막혔다). 열린 동안 간격은 설정 그대로
+                gap = max(gap, CLOSED_REOPEN_SEC)
             if not open_mode and getattr(page, "_last_direct", False):
                 # 12/14 팝콘 방식: 바로 부르기는 확인 1번에 요청 1개(달 넘기기는 2개) → 같은 부담으로 2배 자주 확인
                 gap = max(min(0.25, interval), interval / 2)     # (0.5초면 0.25초마다, 0.25초보다 짧게 정했으면 그 값 그대로)
@@ -5737,7 +5782,7 @@ class Worker(threading.Thread):
 
     def fire_ready(self, page):
         """지금 이 예약 페이지에 쓸 틀이 있으면 돌려준다."""
-        if not DIRECT_FIRE or getattr(self, "fire_off", False):
+        if not DIRECT_FIRE or getattr(self, "fire_off", False) or time.time() < getattr(self, "limited_until", 0):
             return None
         # 12/16 11:48 실제: 대기열(20분 입장권)이 켜진 때 바로 보낸 요청은 'PbpWaitingRoomTicketJwtRequired'로 거절되고,
         # 바로 뒤 화면 누르기까지 '이전 요청 처리 중'(Duplicated)으로 거절돼 빈자리를 놓쳤다 → 입장권이 도는 동안은 화면 누르기로만
