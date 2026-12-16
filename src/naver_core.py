@@ -578,6 +578,7 @@ TICKET_LEFT_JS = r"""() => { const t = (document.body && document.body.textConte
   return m ? (+m[1]) * 60 : null; }"""
 TICKET_RENEW_AFTER = 1.2    # 남은 시간이 0이 된 뒤 이만큼 지나 새로 연다. 화면은 초 단위로 내림해 보여 주므로 실제 끝은 최대 1초 늦다
 #   (가짜 서버: 0.3초 뒤에 열었더니 아직 안 끝난 입장권이라 그대로 → 곧 끝난 입장권으로 눌러 실패)
+TICKET_FIRE_BLOCK = 25 * 60  # 입장권 시계를 마지막으로 본 뒤 이만큼은 바로 보내기를 쉰다 (입장권 20분 + 다시 받는 틈)
 TICKET_READ_EVERY = 20      # 남은 시간을 다시 읽는 간격(초). 모를 때는 3초마다
 # 예약 페이지 닫힘·열림 기록과 통계 (12/14 가원 님: "오픈시간과 닫히는시간도 계속 정보 수집해서 통계내줘")
 # 처음 기록 = 12/14까지 두 PC 실행기록에서 본 것 (네이버_예약페이지_패턴.md). 그 뒤로는 풍뎅이가 닫힘·열림을 볼 때마다
@@ -3243,6 +3244,22 @@ class Worker(threading.Thread):
             self.log(f"{name}: 입구로 바로 가기 실패 ({type(e).__name__}) → 새로고침으로 해요.")
             return False
 
+    async def ticket_clues(self, name, page):
+        """(확인용) 입장권이 어디에 실리는지 찾을 단서: 입장권처럼 생긴 쿠키·저장소 값의 '이름과 길이'만 남긴다 (값은 안 남김)."""
+        try:
+            pat = re.compile(r"ticket|wait|pbp|queue|entrance|jwt", re.I)
+            jwt = re.compile(r"^[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}$")
+            ck = [f"{c['name']}({len(c.get('value') or '')}자{', httpOnly' if c.get('httpOnly') else ''}, {c.get('domain')}{c.get('path')})"
+                  for c in await page.context.cookies()
+                  if "naver" in (c.get("domain") or "") and (pat.search(c["name"]) or jwt.match(c.get("value") or ""))]
+            st = await page.evaluate("""() => { const o = []; const re = /ticket|wait|pbp|queue|entrance|jwt/i, jw = /^[\\w-]{10,}\\.[\\w-]{10,}\\.[\\w-]{10,}$/;
+              for (const [nm, s] of [['local', localStorage], ['session', sessionStorage]]) { try { for (let i = 0; i < s.length; i++) {
+                const k = s.key(i), v = s.getItem(k) || ''; if (re.test(k) || jw.test(v) || /eyJ[\\w-]{20,}\\./.test(v)) o.push(nm + ':' + k + '(' + v.length + '자)'); } } catch (e) {} }
+              return o; }""")
+            self.log(f"{name}: (확인용) 입장권 단서 · 쿠키 {ck or '없음'} · 저장소 {st or '없음'}")
+        except Exception as e:
+            self.log(f"{name}: (확인용) 입장권 단서를 못 읽었어요 ({e.__class__.__name__})")
+
     async def ticket_due(self, name, page):
         """입장권 남은 시간을 가끔 읽어 두고, 끝났으면 True (→ 찾지 말고 바로 새로 열어 순번을 다시 받는다)."""
         now = time.time()
@@ -3255,6 +3272,10 @@ class Worker(threading.Thread):
             if left is not None:
                 first = name not in self.ticket_end
                 self.ticket_end[name] = time.time() + left
+                self.ticket_seen_at = time.time()       # 대기열(입장권)이 켜진 때 → 그동안은 바로 보내지 않는다 (fire_ready)
+                if first and not getattr(self, "ticket_clue_told", False):
+                    self.ticket_clue_told = True
+                    asyncio.ensure_future(self.ticket_clues(name, page))
                 if first:
                     self.log(f"{name}: (확인용) 입장권 남은 시간 {int(left) // 60}분 {int(left) % 60}초 → 끝나면 바로 새로 열어 순번을 다시 받아요.")
         te = self.ticket_end.get(name)
@@ -3752,6 +3773,7 @@ class Worker(threading.Thread):
             closed, bounced, graced = False, None, False
             until = time.time() + 10
             fixes = 0
+            rejected, dup_again = None, 0
             self.track_net(page)
             while True:
                 crash_check(page)
@@ -3789,11 +3811,28 @@ class Worker(threading.Thread):
                     if v == "ok":
                         done = True
                         break
+                    if v == "err" and code == "Duplicated" and dup_again < 2:
+                        # 12/16 11:48 실제: '이전에 요청하신 예약을 처리 중입니다 … 다시 시도해 주세요' (바로 앞 요청과 겹침)
+                        # → 예약은 안 된 것. 안내를 닫고 잠깐 뒤 다시 누른다 (2번까지)
+                        dup_again += 1
+                        self.log(f"{name}: [{label}] 요청이 '이전 요청 처리 중'으로 거절됐어요 → 안내를 닫고 다시 눌러요 ({dup_again}/2).")
+                        await asyncio.sleep(0.7)
+                        try:
+                            await page.evaluate(ERR_JS, [r"이전에\s*요청하신|처리\s*중입니다", False, True])
+                        except Exception:
+                            pass
+                        t_press = time.time()
+                        if marked:
+                            await self.click_sel(page, "[data-nbk-final]", 5000)
+                        else:
+                            await self.fast_click(page, btn, 5000)
+                        step(f"'처리 중' 뒤 다시 누름({dup_again})")
+                        until = time.time() + 10
+                        continue
                     if v == "err" and code != "RT47":
-                        self.log(f"{name}: [{label}] 요청을 네이버가 거절했어요 ({code}) → 예약 안 됨. 다시 찾아요.")
-                        if self.submitted == name:
-                            self.submitted = None
-                        raise SiteError(f"[{label}] 요청이 거절됨 ({code})")
+                        # (예전: 여기서 낸 SiteError가 아래 except에 먹혀 10초 동안 같은 줄만 100번 넘게 찍고 '완료 화면 안 보임'으로 알렸다)
+                        rejected = code
+                        break
                     left_page = "/request" not in u and not ITEM_PAGE_RE.search(u)
                     if left_page or await page.get_by_text(DONE_RE).count():
                         if v == "unknown" or (v is None and not getattr(page, "_submits", None)):
@@ -3860,6 +3899,12 @@ class Worker(threading.Thread):
                         until = time.time() + 10
                 except Exception:
                     pass
+            if rejected:
+                step(f"결과: 거절 ({rejected})")
+                self.log(f"{name}: [{label}] 요청을 네이버가 거절했어요 ({rejected}) → 예약 안 됨. 다시 찾아요.")
+                if self.submitted == name:
+                    self.submitted = None
+                raise SiteError(f"[{label}] 요청이 거절됨 ({rejected})")
             if bounced:
                 step(f"결과: {bounced} 화면으로 넘어감")
                 if self.submitted == name:      # (굳었다 풀린 창이 다른 창의 차례를 지우지 않게: 16차)
@@ -5661,6 +5706,14 @@ class Worker(threading.Thread):
         """지금 이 예약 페이지에 쓸 틀이 있으면 돌려준다."""
         if not DIRECT_FIRE or getattr(self, "fire_off", False):
             return None
+        # 12/16 11:48 실제: 대기열(20분 입장권)이 켜진 때 바로 보낸 요청은 'PbpWaitingRoomTicketJwtRequired'로 거절되고,
+        # 바로 뒤 화면 누르기까지 '이전 요청 처리 중'(Duplicated)으로 거절돼 빈자리를 놓쳤다 → 입장권이 도는 동안은 화면 누르기로만
+        if time.time() - getattr(self, "ticket_seen_at", 0) < TICKET_FIRE_BLOCK:
+            if not getattr(self, "ticket_block_told", False):
+                self.ticket_block_told = True
+                self.log("(바로 보내기) 대기열 입장권이 도는 동안은 바로 보내지 않아요 → 화면 누르기로 해요 (바로 보낸 요청에는 입장권이 안 실려 거절돼요).")
+            return None
+        self.ticket_block_told = False
         if getattr(self, "fire_tpl", None) is None:
             self.fire_tpl = self.fire_load() or False
             if self.fire_tpl:
@@ -5776,7 +5829,12 @@ class Worker(threading.Thread):
             if time.time() - told.get(key, 0) > 60:
                 told[key] = time.time()
                 telegram_bg(f"👀 {key.replace('-', '/')} 빈자리가 잠깐 보였는데 시간 목록에 뜨기 전에 사라졌어요 (다른 사람이 먼저). 계속 살펴요.", self.log)
-        if sl and not r.get("bookingId") and any(c not in ("RT47", "Duplicated") for c in codes):
+        if any("WaitingRoom" in c for c in codes):
+            self.ticket_seen_at = time.time()
+            if not getattr(self, "ticket_clue_told2", False):
+                self.ticket_clue_told2 = True
+                asyncio.ensure_future(self.ticket_clues(name, page))
+        if sl and not r.get("bookingId") and any(c not in ("RT47", "Duplicated") and "WaitingRoom" not in c for c in codes):
             self.fire_fails = getattr(self, "fire_fails", 0) + 1
             if self.fire_fails >= FIRE_FAIL_MAX:
                 self.fire_off = True
