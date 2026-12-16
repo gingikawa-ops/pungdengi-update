@@ -918,11 +918,13 @@ WARM_JS = r"""async (a) => {
     sp.startDateTime = d + 'T00:00:00+09:00'; sp.endDateTime = d + 'T00:00:00+09:00';
     const c = new AbortController(), tm = setTimeout(() => c.abort(), 4000);
     try { const r = await fetch(a.hourly.url + (a.hourly.url.includes('?') ? '&' : '?') + '_=' + Date.now() + i, {method: 'POST', headers: a.hourly.headers, body: JSON.stringify(hb), credentials: 'include', signal: c.signal});
+      why[d] = String(r.status);
       const j = await r.json(), bs = ((j.data || {}).schedule || {}).bizItemSchedule, hs = (bs && bs.hourly) || [];
+      why[d] = r.status + ' ' + ((j.errors || []).map(e => String((e.extensions && e.extensions.code) || e.message || '?').slice(0, 40))[0] || ('칸 ' + hs.length));
       res[d] = hs.filter(h => h.slotId && h.unitStartTime).map(h => ({t: String(h.unitStartTime).slice(11, 16), slotId: h.slotId,
         iso: String(h.unitStartDateTime || '').replace(/(\.\d+)?Z$/, '.000Z'), price: (h.prices && h.prices[0]) || {},
         free: (h.isSaleDay !== false && h.isUnitSaleDay !== false) ? Math.max(0, (h.unitStock || 0) - (h.unitBookingCount || 0)) : 0}));
-    } catch (e) {} finally { clearTimeout(tm); } }));
+    } catch (e) { why[d] = (why[d] ? why[d] + ' ' : '') + String(e).slice(0, 50); } finally { clearTimeout(tm); } }));
   return res;
 }"""
 # 12/15 23:48 가원 님: "예약페이지 막혀있는데 데이터로 취소표 풀린 거는 확인 가능해?" → 닫혀 있을 때 시간 목록을 한 번만 물어
@@ -930,17 +932,19 @@ WARM_JS = r"""async (a) => {
 # 42차(12/16): 지켜보기를 창 안에서 끝까지 한다. 시간 목록을 받고, 원하는 빈 시간이 있으면 프로그램으로 돌아오지 않고 그 자리에서
 # 예약 요청을 보낸다 (12/16 06:57 실제: 조회 시작 뒤 0.28초에 보냄 = 조회 약 0.12초 + 프로그램을 거치는 시간). 마감이면 다음 빈 시간으로.
 WATCH_JS = r"""async (a) => {
-  const T0 = performance.now(), res = {}, raw = {}, out = {res, wall0: Date.now()};
+  const T0 = performance.now(), res = {}, raw = {}, why = {}, out = {res, why, wall0: Date.now()};
   await Promise.all(a.days.map(async (day, i) => {
     const d = day.date, hb = JSON.parse(JSON.stringify(a.hourly.body)), sp = hb.variables.scheduleParams;
     sp.startDateTime = d + 'T00:00:00+09:00'; sp.endDateTime = d + 'T00:00:00+09:00';
     const c = new AbortController(), tm = setTimeout(() => c.abort(), 2500);
     try { const r = await fetch(a.hourly.url + (a.hourly.url.includes('?') ? '&' : '?') + '_=' + Date.now() + i, {method: 'POST', headers: a.hourly.headers, body: JSON.stringify(hb), credentials: 'include', signal: c.signal});
+      why[d] = String(r.status);
       const j = await r.json(), bs = ((j.data || {}).schedule || {}).bizItemSchedule, hs = (bs && bs.hourly) || [];
+      why[d] = r.status + ' ' + ((j.errors || []).map(e => String((e.extensions && e.extensions.code) || e.message || '?').slice(0, 40))[0] || ('칸 ' + hs.length));
       res[d] = hs.filter(h => h.slotId && h.unitStartTime).map(h => ({t: String(h.unitStartTime).slice(11, 16), slotId: h.slotId,
         iso: String(h.unitStartDateTime || '').replace(/(\.\d+)?Z$/, '.000Z'), price: (h.prices && h.prices[0]) || {},
         free: (h.isSaleDay !== false && h.isUnitSaleDay !== false) ? Math.max(0, (h.unitStock || 0) - (h.unitBookingCount || 0)) : 0}));
-    } catch (e) {} finally { clearTimeout(tm); } }));
+    } catch (e) { why[d] = (why[d] ? why[d] + ' ' : '') + String(e).slice(0, 50); } finally { clearTimeout(tm); } }));
   out.q_ms = Math.round(performance.now() - T0);
   if (!a.submit) return out;
   const cands = [];
@@ -5928,7 +5932,8 @@ class Worker(threading.Thread):
             self.watch_err = getattr(self, "watch_err", 0) + 1
             if self.watch_err == WATCH_ERR_MAX:
                 self.watch_off = True
-                self.log(f"(직접 잡기) 시간 목록 조회가 {WATCH_ERR_MAX}번 연달아 안 돼서 이번 실행에선 꺼요 → 평소 방식으로만 해요.")
+                why = " / ".join(str(v) for v in (out.get("why") or {}).values())[:120] or "창이 답하지 않음"
+                self.log(f"(직접 잡기) 시간 목록 조회가 {WATCH_ERR_MAX}번 연달아 안 돼서 이번 실행에선 꺼요 → 평소 방식으로만 해요. (마지막 답: {why})")
             return None
         self.watch_err = 0
         self.watch_n = getattr(self, "watch_n", 0) + 1
