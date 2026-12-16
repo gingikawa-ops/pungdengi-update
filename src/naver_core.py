@@ -578,6 +578,7 @@ TICKET_LEFT_JS = r"""() => { const t = (document.body && document.body.textConte
   return m ? (+m[1]) * 60 : null; }"""
 TICKET_RENEW_AFTER = 1.2    # 남은 시간이 0이 된 뒤 이만큼 지나 새로 연다. 화면은 초 단위로 내림해 보여 주므로 실제 끝은 최대 1초 늦다
 #   (가짜 서버: 0.3초 뒤에 열었더니 아직 안 끝난 입장권이라 그대로 → 곧 끝난 입장권으로 눌러 실패)
+TICKET_FIRE = True          # 대기열 중에도 입장권 쿠키를 요청에 실어 바로 보낸다 (44차. 거절되면 그 실행에선 화면 누르기로 돌아감)
 TICKET_FIRE_BLOCK = 25 * 60  # 입장권 시계를 마지막으로 본 뒤 이만큼은 바로 보내기를 쉰다 (입장권 20분 + 다시 받는 틈)
 TICKET_READ_EVERY = 20      # 남은 시간을 다시 읽는 간격(초). 모를 때는 3초마다
 # 예약 페이지 닫힘·열림 기록과 통계 (12/14 가원 님: "오픈시간과 닫히는시간도 계속 정보 수집해서 통계내줘")
@@ -832,6 +833,7 @@ FIRE_JS = r"""async (a) => {
     out.salvo = a.salvo.length; out.sent_ms = 0;
     const rs = await Promise.all(a.salvo.map(async s => {
       const body = JSON.parse(JSON.stringify(a.submit.body)), inp = body.variables.input;
+      if (a.ticket) inp.entranceTicket = a.ticket; else delete inp.entranceTicket;   // 대기열 입장권: 지금 것만 싣는다 (틀에 남은 옛 것은 뺌)
       const tp = (inp.priceTypeJson && inp.priceTypeJson[0]) || {}, hp = s.price || {}, np = {};
       for (const k of Object.keys(tp)) np[k] = (k in hp) ? hp[k] : tp[k];
       np.bookingCount = 1; np.slotId = s.slotId;
@@ -885,6 +887,7 @@ FIRE_JS = r"""async (a) => {
   }
   for (const {day, h} of cands.slice(0, a.tries || 1)) {
     const body = JSON.parse(JSON.stringify(a.submit.body)), inp = body.variables.input;
+      if (a.ticket) inp.entranceTicket = a.ticket; else delete inp.entranceTicket;   // 대기열 입장권: 지금 것만 싣는다 (틀에 남은 옛 것은 뺌)
     const tp = (inp.priceTypeJson && inp.priceTypeJson[0]) || {}, hp = (h.prices && h.prices[0]) || {}, np = {};
     for (const k of Object.keys(tp)) np[k] = (k in hp) ? hp[k] : tp[k];
     np.bookingCount = 1; np.slotId = h.slotId;
@@ -958,6 +961,7 @@ WATCH_JS = r"""async (a) => {
   const f = {tried: [], steps: [], hourly_ms: out.q_ms}; out.fire = f;
   for (const {date, x} of cands.slice(0, a.tries || 1)) {
     const body = JSON.parse(JSON.stringify(a.submit.body)), inp = body.variables.input;
+      if (a.ticket) inp.entranceTicket = a.ticket; else delete inp.entranceTicket;   // 대기열 입장권: 지금 것만 싣는다 (틀에 남은 옛 것은 뺌)
     const tp = (inp.priceTypeJson && inp.priceTypeJson[0]) || {}, hp = x.price || {}, np = {};
     for (const k of Object.keys(tp)) np[k] = (k in hp) ? hp[k] : tp[k];
     np.bookingCount = 1; np.slotId = x.slotId;
@@ -3264,6 +3268,30 @@ class Worker(threading.Thread):
         except Exception as e:
             self.log(f"{name}: (확인용) 입장권 단서를 못 읽었어요 ({e.__class__.__name__})")
 
+    def ticket_now(self):
+        """대기열이 켜진 동안(입장권 시계를 본 뒤 TICKET_FIRE_BLOCK 안)에만 읽어 둔 입장권 값을 준다. 꺼진 때는 None(입장권 없이 보냄, 12/16 15:01 실제 성공)."""
+        if time.time() - getattr(self, "ticket_seen_at", 0) >= TICKET_FIRE_BLOCK:
+            return None
+        return (getattr(self, "ticket_val", None) or {}).get("v")
+
+    async def ticket_fetch(self, name, page):
+        """입장권 쿠키(pwr-entrance-ticket_<대기열 번호>)를 읽어 둔다. 12/16 16:24 실제: 화면이 보낸 마지막 버튼 요청의
+        input.entranceTicket(486자)이 대기열이 꺼진 때의 요청과 다른 단 하나였고, 길이가 이 쿠키와 같다. 값은 기록에 남기지 않는다."""
+        try:
+            cs = [c for c in await page.context.cookies() if "booking.naver.com" in (c.get("domain") or "") and c.get("value")]
+            ent = [c for c in cs if c["name"].startswith("pwr-entrance-ticket_")]
+            wait_ids = {c["name"].split("_", 1)[1] for c in cs if c["name"].startswith("pwr-waiting-ticket_")}
+            both = [c for c in ent if c["name"].split("_", 1)[1] in wait_ids]     # 대기표와 짝이 맞는 것이 지금 대기열 (12/16 12:07엔 옛 것이 하나 더 있었다)
+            pick = max(both or ent, key=lambda c: c.get("expires") or 0, default=None)
+            old = (getattr(self, "ticket_val", None) or {}).get("v")
+            self.ticket_val = {"v": pick["value"], "name": pick["name"], "at": time.time()} if pick else None
+            if pick and pick["value"] != old:
+                self.log(f"{name}: (바로 보내기) 대기열 입장권을 읽어 뒀어요 ({pick['name']}, {len(pick['value'])}자) → 대기열 중에도 요청에 실어 바로 보내요.")
+            return bool(pick) and pick["value"] != old
+        except Exception as e:
+            self.log(f"{name}: (바로 보내기) 입장권을 못 읽었어요 ({e.__class__.__name__}) → 화면 누르기로 해요.")
+            return False
+
     async def ticket_due(self, name, page):
         """입장권 남은 시간을 가끔 읽어 두고, 끝났으면 True (→ 찾지 말고 바로 새로 열어 순번을 다시 받는다)."""
         now = time.time()
@@ -3276,7 +3304,8 @@ class Worker(threading.Thread):
             if left is not None:
                 first = name not in self.ticket_end
                 self.ticket_end[name] = time.time() + left
-                self.ticket_seen_at = time.time()       # 대기열(입장권)이 켜진 때 → 그동안은 바로 보내지 않는다 (fire_ready)
+                self.ticket_seen_at = time.time()       # 대기열(입장권)이 켜진 때 → 입장권을 실어야 바로 보낼 수 있다 (fire_ready)
+                asyncio.ensure_future(self.ticket_fetch(name, page))     # 뒤에서 읽어 둠 (기다리지 않음)
                 if first and not getattr(self, "ticket_clue_told", False):
                     self.ticket_clue_told = True
                     asyncio.ensure_future(self.ticket_clues(name, page))
@@ -5712,12 +5741,13 @@ class Worker(threading.Thread):
             return None
         # 12/16 11:48 실제: 대기열(20분 입장권)이 켜진 때 바로 보낸 요청은 'PbpWaitingRoomTicketJwtRequired'로 거절되고,
         # 바로 뒤 화면 누르기까지 '이전 요청 처리 중'(Duplicated)으로 거절돼 빈자리를 놓쳤다 → 입장권이 도는 동안은 화면 누르기로만
-        if time.time() - getattr(self, "ticket_seen_at", 0) < TICKET_FIRE_BLOCK:
+        if time.time() - getattr(self, "ticket_seen_at", 0) < TICKET_FIRE_BLOCK and (
+                not TICKET_FIRE or getattr(self, "ticket_fire_bad", False) or not self.ticket_now()):
             if not getattr(self, "ticket_block_told", False):
                 self.ticket_block_told = True
-                self.log("(바로 보내기) 대기열 입장권이 도는 동안은 바로 보내지 않아요 → 화면 누르기로 해요 (바로 보낸 요청에는 입장권이 안 실려 거절돼요).")
+                self.log("(바로 보내기) 대기열 입장권이 도는 동안은 바로 보내지 않아요 → 화면 누르기로 해요 (" +
+                         ("입장권을 실어 보냈는데도 거절됐어요" if getattr(self, "ticket_fire_bad", False) else "실을 입장권을 아직 못 읽었어요") + ").")
             return None
-        self.ticket_block_told = False
         if getattr(self, "fire_tpl", None) is None:
             self.fire_tpl = self.fire_load() or False
             if self.fire_tpl:
@@ -5770,7 +5800,7 @@ class Worker(threading.Thread):
         else:
             try:
                 r = await asyncio.wait_for(page.evaluate(FIRE_JS, {"days": days, "submit": tpl["submit"], "hourly": tpl["hourly"],
-                                                                   "tries": FIRE_TRIES, "retry_ms": retry_ms, "salvo": salvo}), 8)
+                                                                   "tries": FIRE_TRIES, "retry_ms": retry_ms, "salvo": salvo, "ticket": self.ticket_now()}), 8)
             except Exception as e:
                 r = {"err": f"{e.__class__.__name__}: {str(e)[:80]}", "steps": []}
         r = r or {}
@@ -5834,7 +5864,14 @@ class Worker(threading.Thread):
                 told[key] = time.time()
                 telegram_bg(f"👀 {key.replace('-', '/')} 빈자리가 잠깐 보였는데 시간 목록에 뜨기 전에 사라졌어요 (다른 사람이 먼저). 계속 살펴요.", self.log)
         if any("WaitingRoom" in c for c in codes):
+            had = self.ticket_now()
             self.ticket_seen_at = time.time()
+            if had:         # 입장권을 실었는데도 거절: 그새 새 입장권으로 바뀐 게 아니면 이번 실행에선 화면 누르기로만
+                if not await self.ticket_fetch(name, page):
+                    self.ticket_fire_bad = True
+                    self.ticket_block_told = False
+            else:
+                asyncio.ensure_future(self.ticket_fetch(name, page))
             if not getattr(self, "ticket_clue_told2", False):
                 self.ticket_clue_told2 = True
                 asyncio.ensure_future(self.ticket_clues(name, page))
@@ -5921,7 +5958,7 @@ class Worker(threading.Thread):
             return None
         t0 = time.time()
         try:
-            out = await asyncio.wait_for(page.evaluate(WATCH_JS, {"hourly": tpl["hourly"], "submit": tpl["submit"], "days": days, "tries": FIRE_TRIES}), 12)
+            out = await asyncio.wait_for(page.evaluate(WATCH_JS, {"hourly": tpl["hourly"], "submit": tpl["submit"], "days": days, "tries": FIRE_TRIES, "ticket": self.ticket_now()}), 12)
         except BaseException:
             out = None
         out = out or {}
@@ -6149,7 +6186,8 @@ class Worker(threading.Thread):
             where = None
             if isinstance(tk, str) and tk:
                 try:
-                    where = await page.evaluate(TICKET_WHERE_JS, tk)
+                    where = ",".join("쿠키:" + c["name"] for c in await page.context.cookies() if c.get("value") == tk) or None
+                    where = where or await page.evaluate(TICKET_WHERE_JS, tk)
                 except Exception:
                     where = "?"
             out.append(f"마지막 버튼 요청 {us.path}?{','.join(k for k, _ in parse_qsl(us.query))} · 머리글 {sorted(sub['headers'])} · "
