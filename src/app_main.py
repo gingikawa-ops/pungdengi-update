@@ -137,8 +137,10 @@ class MainApp:
                             "팝콘·네이버·CGV·메가박스는 텔레그램·디스코드로 알려요.",
                  background=U.SIDEBAR, foreground=U.SIDE_DIM, font=U.font(8), justify="left",
                  wraplength=U.px(188)).pack(side="bottom", anchor="w", padx=U.px(26), pady=(0, U.px(12)))
-        tk.Frame(side, background=U.SIDE_LINE, height=1).pack(side="bottom", fill="x", padx=U.px(22),
-                                                               pady=(0, U.px(14)))
+        foot = tk.Frame(side, background=U.SIDE_LINE, height=1)
+        foot.pack(side="bottom", fill="x", padx=U.px(22), pady=(0, U.px(14)))
+        # 12/16 깅이 님: 네이버 탭을 볼 때 메뉴 아래 빈자리에 풍뎅이 짤(네이버 침입 감지!). 창 크기·배율에 맞춰 크기를 고르고 자리가 없으면 숨는다
+        self.naver_pic = U.FitPicture(side, "풍뎅이_네이버", it, foot, pad=22, gap=18, bg=U.SIDEBAR)
 
         self.content = ttk.Frame(root, style="Bg.TFrame", padding=(28, 24))
         self.content.pack(side="left", fill="both", expand=True)
@@ -220,6 +222,7 @@ class MainApp:
         self.pages[key].pack(fill="both", expand=True)
         for k, it in self.items.items():
             it.set_active(k == key)
+        self.naver_pic.show(key == "naver")
         self.current = key
         self.settings["last_tab"] = key
         self.save()

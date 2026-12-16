@@ -470,6 +470,55 @@ class StatusLine(ttk.Label):
         self.configure(text=msg.strip().splitlines()[0][:160] if msg.strip() else "")
 
 
+class FitPicture(tk.Label):
+    """빈자리에 맞춰 그림을 넣는다. 디자인/<폴더>/<가로 픽셀>.png 중 above 아래 ~ below 위(없으면 box 끝)에
+    들어가는 가장 큰 것을 골라 가운데 놓고, 자리가 모자라면 숨긴다. (tk는 PNG를 부드럽게 줄이지 못해 크기별로
+    미리 만들어 둠: 시험도구/네이버_짤_크기별로.py) place로 얹어서 다른 칸 배치는 바뀌지 않는다."""
+
+    def __init__(self, box, folder, above, below=None, pad=16, gap=14, bg=CARD):
+        super().__init__(box, background=bg, bd=0, highlightthickness=0)
+        self.box, self.above, self.below = box, above, below
+        self.pad, self.gap = px(pad), px(gap)
+        self.folder = DESIGN / folder
+        self.sizes = sorted(int(p.stem) for p in self.folder.glob("*.png") if p.stem.isdigit())
+        self.imgs, self.shown, self.on = {}, None, True
+        if self.sizes:
+            self.ratio = self.load(self.sizes[0]).height() / self.sizes[0]
+            for w in (box, above, below):
+                if w is not None:
+                    w.bind("<Configure>", lambda e: self.after_idle(self.fit), add="+")
+
+    def load(self, w):
+        if w not in self.imgs:
+            self.imgs[w] = tk.PhotoImage(master=self, file=str(self.folder / f"{w}.png"))
+        return self.imgs[w]
+
+    def show(self, on):
+        self.on = on
+        self.fit()
+
+    def fit(self):
+        if not self.winfo_exists() or not self.sizes:
+            return
+        top = self.above.winfo_y() + self.above.winfo_height() + self.gap
+        bottom = (self.below.winfo_y() if self.below is not None else self.box.winfo_height()) - self.gap
+        room_w = self.box.winfo_width() - 2 * self.pad
+        room_h = bottom - top
+        fits = [w for w in self.sizes if w <= room_w and round(w * self.ratio) <= room_h]
+        if not (self.on and fits):
+            if self.shown is not None:
+                self.place_forget()
+                self.shown = None
+            return
+        w = fits[-1]
+        h = round(w * self.ratio)
+        spot = (w, self.pad + (room_w - w) // 2, top + (room_h - h) // 2)
+        if spot != self.shown:
+            self.configure(image=self.load(w))
+            self.place(x=spot[1], y=spot[2])
+            self.shown = spot
+
+
 class ScrollArea(ttk.Frame):
     """세로 스크롤 영역. 안쪽은 .inner (내용이 다 보이면 스크롤 막대는 숨긴다)"""
 
