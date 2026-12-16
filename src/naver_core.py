@@ -4748,6 +4748,13 @@ class Worker(threading.Thread):
                     page._fire = None
                     for lbl in (rf or {}).get("closed") or []:
                         still_listed(lbl)
+                    # 12/16 10:26 실제(12/18 15:00): 바로 보낸 요청이 '마감'인데 화면에선 못 찾아 아무 알림이 없었다 → 한 줄 알림
+                    # (같은 시간은 1분에 한 번, 오픈런에선 안 보냄)
+                    told = self.__dict__.setdefault("miss_told", {})
+                    for lbl in ((rf or {}).get("closed") or [] if not open_mode else []):
+                        if time.time() - told.get(lbl, 0) > 60:
+                            told[lbl] = time.time()
+                            telegram_bg(f"❌ {lbl} 놓쳤어요 (마감, 다른 사람이 먼저). 계속 살펴요.", self.log)
             if picked and self.running.is_set() and not blocked_page(page.url):
                 if open_mode:
                     # 오픈런: 창마다 따로 진행한다 (다른 창은 이 시간을 빼고 다음 시간을 노림). 마지막 버튼은 한 창씩.
@@ -4793,7 +4800,9 @@ class Worker(threading.Thread):
                     # 마감 안내 → 날짜 선택 화면(원래 주소)으로 돌아가 새로고침 감시를 계속한다
                     self.bad_slots[picked] = time.time() + CLOSED_SKIP_SEC
                     still_listed(picked)
-                    if not open_mode:   # 오픈런에선 놓칠 때마다 보내지 않고, 오픈런이 끝날 때 한 번만 알린다
+                    told = self.__dict__.setdefault("miss_told", {})
+                    if not open_mode and time.time() - told.get(picked, 0) > 10:   # 오픈런에선 놓칠 때마다 보내지 않고, 끝날 때 한 번만 알린다
+                        told[picked] = time.time()
                         telegram_bg(f"❌ {picked} 놓쳤어요 (마감). 계속 살펴요.", self.log)
                     self.caught = None
                     self.chasing.pop(picked, None)
