@@ -1084,7 +1084,8 @@ DONE_RE = re.compile(r"예약(이|을)?\s*(신청|확정|완료)\s*(되었|됐|�
 # (가짜 서버 seed 5134: [다음] 뒤 page.url이 아직 앞 화면 주소인 채로 [동의하고 예약하기] 뒤 '일시적인 오류' 알림창 → 예약 0건인데
 #  '🎉 예약 신청 완료'로 알고 모든 창이 멈춤). 완료 화면은 다른 주소이거나 '예약 확정·완료' 글자로 알아본다.
 ITEM_PAGE_RE = re.compile(r"/items/\d+/?(?:[?#]|$)")
-CATCH_MIN_SEC = 0.5       # 취소표 잡기: 한 창을 새로고침하는 최소 간격 (2026-12-04 사용자 요청으로 1→0.5초, 너무 잦으면 네이버가 막을 수 있음)
+CATCH_MIN_SEC = 0.1       # 취소표 잡기: 한 창을 새로고침하는 최소 간격 (12/4 1→0.5초, 12/16 가원 님 "0.1초로도 줄이게, 아주 잠깐만" → 0.1초. 너무 잦으면 네이버가 막을 수 있음)
+CATCH_WARN_SEC = 0.5      # 이보다 짧게 시작하면 한 번 묻는다 (요청이 몇 배로 늘어남)
 CATCH_LOG_SEC = 300       # 취소표 잡기: '아직 없어요' 기록 간격
 # 가벼운 새로고침: 페이지 전체를 다시 불러오지 않고 달력의 [다음 달]→[이전 달]을 눌러 일정 데이터(graphql schedule)만
 # 새로 받아 다시 그리게 한다 (2026-12-01 확인: 달을 넘기면 schedule 요청이 바로 나가고, 날짜 클릭은 요청이 없음).
@@ -4992,7 +4993,7 @@ class Worker(threading.Thread):
             gap = OPEN_FAST_RELOAD if (open_mode and cycle_at < fast_until) else interval
             if not open_mode and getattr(page, "_last_direct", False):
                 # 12/14 팝콘 방식: 바로 부르기는 확인 1번에 요청 1개(달 넘기기는 2개) → 같은 부담으로 2배 자주 확인
-                gap = max(0.25, interval / 2)
+                gap = max(min(0.25, interval), interval / 2)     # (0.5초면 0.25초마다, 0.25초보다 짧게 정했으면 그 값 그대로)
             end = cycle_at + gap * (random.uniform(0.97, 1.03) if open_mode else random.uniform(0.9, 1.1))
             if rush:
                 # 일정 데이터에 빈자리가 먼저 보였을 때는 다음 차례(약 1초)를 기다리지 않는다.
