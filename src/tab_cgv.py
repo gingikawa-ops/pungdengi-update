@@ -7,6 +7,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from itertools import takewhile
 from pathlib import Path
@@ -17,6 +18,64 @@ import ui_common as U
 
 SRC_DIR = Path(__file__).resolve().parent
 MARK = "@@CGV "      # 하위 프로세스가 목록을 돌려줄 때 줄 앞에 붙이는 표시
+
+
+MUTEX = "CGV_AutoBooking_SingleInstance"
+PID_FILE = "cgv_child.pid"   # 지금 돌고 있는 CGV 하위 프로세스 번호 (남은 것 정리용)
+
+
+def kill_leftover():
+    """전에 켠 풍뎅이가 남긴 CGV 하위 프로세스(와 그 크롬)를 끈다. 끈 게 있으면 True.
+    풍뎅이는 한 번에 하나만 켜지므로, 지금 풍뎅이가 띄운 것이 아닌 CGV 하위 프로세스는 남은 것이다.
+    번호가 다른 프로그램에 다시 쓰였을 수 있어서, 같은 실행 파일일 때만 끈다."""
+    try:
+        pid = int((Path.cwd() / PID_FILE).read_text(encoding="utf-8").strip())
+    except Exception:
+        return kill_leftover_by_cmdline()
+    if pid == os.getpid():
+        return kill_leftover_by_cmdline()
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return kill_leftover_by_cmdline()
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = wintypes.DWORD(1024)
+            if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                return kill_leftover_by_cmdline()
+        finally:
+            k32.CloseHandle(h)
+        if os.path.normcase(os.path.abspath(buf.value)) != os.path.normcase(os.path.abspath(sys.executable)):
+            return kill_leftover_by_cmdline()
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+        print("전에 켜 둔 CGV 자동예매가 남아 있어서 끄고 다시 시작해요.")
+        return True
+    except Exception:
+        return False
+
+
+def kill_leftover_by_cmdline():
+    """번호 파일이 없을 때(예전 버전이 남긴 것): 명령줄에 --run-cgv 가 든 같은 실행 파일을 찾아 끈다."""
+    try:
+        exe = os.path.basename(sys.executable).replace("'", "")
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
+              "Where-Object { $_.CommandLine -like '*--run-cgv*' } | "
+              "ForEach-Object { $_.ProcessId }" % exe)
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                             timeout=15, creationflags=0x08000000).stdout
+        pids = [int(x) for x in out.split() if x.isdigit() and int(x) != os.getpid()]
+        for pid in pids:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+        if pids:
+            print("전에 켜 둔 CGV 자동예매가 남아 있어서 끄고 다시 시작해요.")
+        return bool(pids)
+    except Exception:
+        return False
 
 
 def child_cmd(workdir):
@@ -52,13 +111,25 @@ def run_cgv_child(workdir):
         return
     import cgv_watch as cgv
     import ctypes
-    ctypes.windll.kernel32.CreateMutexW(None, False, "CGV_AutoBooking_SingleInstance")
-    if ctypes.windll.kernel32.GetLastError() == 183:
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW(None, False, MUTEX)
+    if k32.GetLastError() == 183 and kill_leftover():
+        # 예전에 켜 둔 풍뎅이가 남긴 CGV를 끄고 다시 잡아 본다 (끝나는 데 잠깐 걸려요)
+        for _ in range(20):
+            time.sleep(0.25)
+            k32.CreateMutexW(None, False, MUTEX)
+            if k32.GetLastError() != 183:
+                break
+    if k32.GetLastError() == 183:
         if job["mode"] != "run":
             print(MARK + json.dumps({"error": "CGV 자동예매가 이미 실행 중이에요."}))
         else:
             cgv.popup("CGV 자동예매가 이미 실행 중이에요.\n먼저 켜 둔 프로그램의 크롬 창을 닫고 다시 실행하세요.")
         return
+    try:
+        (Path(workdir) / PID_FILE).write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
     if job["mode"] != "run":
         try:
             res = cgv.query(job)
@@ -625,7 +696,6 @@ class CgvTab(ttk.Frame):
             self.after(150, self.poll)
 
     def shutdown(self):
-        if self.proc and self.proc.poll() is None:
-            if self.mode != "run" or messagebox.askyesno(
-                    "CGV", "CGV 자동예매가 실행 중이에요. 같이 끌까요?\n(아니오 = 프로그램만 닫고 CGV는 계속)"):
-                self.stop()
+        """풍뎅이를 끌 때는 묻지 않고 CGV(크롬 포함)도 같이 끈다.
+        남겨 두면 창 없이 계속 돌아서, 다시 켤 때 '이미 실행 중'이 떠요."""
+        self.stop()
