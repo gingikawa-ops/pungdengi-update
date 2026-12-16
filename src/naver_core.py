@@ -585,7 +585,7 @@ TICKET_LEFT_JS = r"""() => { const t = (document.body && document.body.textConte
   return m ? (+m[1]) * 60 : null; }"""
 TICKET_RENEW_AFTER = 1.2    # 남은 시간이 0이 된 뒤 이만큼 지나 새로 연다. 화면은 초 단위로 내림해 보여 주므로 실제 끝은 최대 1초 늦다
 #   (가짜 서버: 0.3초 뒤에 열었더니 아직 안 끝난 입장권이라 그대로 → 곧 끝난 입장권으로 눌러 실패)
-CLOSED_REOPEN_SEC = 1.0     # 예약 페이지가 닫힌('운영하지 않는') 동안 다시 열어 보는 간격 (12/16 깅이 결정)
+CLOSED_REOPEN_SEC = 0       # 닫힌('운영하지 않는') 동안 다시 열기의 가장 짧은 간격. 0 = 설정 간격 그대로 (12/16 23:17 깅이: 닫힌 동안은 직접 쉬겠다, 0.5초 유지)
 LIMIT_WAIT = 60             # '과다한 요청'으로 막히면 이만큼 아무 요청도 안 보내고 쉰 뒤 한 번 다시 연다. 또 막혀 있으면 두 배씩
 LIMIT_WAIT_MAX = 600        # (최대 10분). 12/16 실제: 막힌 채 8초마다 다시 열기를 20분 넘게 되풀이했다
 TICKET_FIRE = True          # 대기열 중에도 입장권 쿠키를 요청에 실어 바로 보낸다 (44차. 거절되면 그 실행에선 화면 누르기로 돌아감)
@@ -5065,8 +5065,8 @@ class Worker(threading.Thread):
                 self.closed_probe_task = asyncio.ensure_future(self.closed_probe(name, page, cfg))
             gap = OPEN_FAST_RELOAD if (open_mode and cycle_at < fast_until) else interval
             if blocked_since is not None and not open_mode:
-                # 12/16 23:10 깅이 결정: 닫힌 동안만 다시 열기를 1초에 한 번 (회사 PC가 2시간 닫힌 동안 47,000번 다시 열다가
-                # '과다한 요청'으로 막혔다). 열린 동안 간격은 설정 그대로
+                # 회사 PC가 2시간 닫힌 동안 47,000번 다시 열다가 '과다한 요청'으로 막혔다(12/16). 깅이는 설정 간격 유지를 골랐다
+                # (닫힌 동안은 직접 쉼) → CLOSED_REOPEN_SEC=0이라 지금은 아무것도 안 바뀜
                 gap = max(gap, CLOSED_REOPEN_SEC)
             if not open_mode and getattr(page, "_last_direct", False):
                 # 12/14 팝콘 방식: 바로 부르기는 확인 1번에 요청 1개(달 넘기기는 2개) → 같은 부담으로 2배 자주 확인
