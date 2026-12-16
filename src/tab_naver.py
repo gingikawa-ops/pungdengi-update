@@ -147,10 +147,10 @@ class NaverTab(ttk.Frame):
         ttk.Separator(r).pack(fill="x", pady=(6, 4))
         row = ttk.Frame(r, style="Panel.TFrame")
         row.pack(fill="x", pady=(2, 2))
-        ttk.Label(row, text="취소표: 창마다", style="CardSub.TLabel").pack(side="left")
+        ttk.Label(row, text="취소표 확인 간격", style="CardSub.TLabel").pack(side="left")
         ttk.Spinbox(row, textvariable=self.catch_sec, from_=core.CATCH_MIN_SEC, to=600, increment=0.5,
                     width=5).pack(side="left", padx=4)
-        ttk.Label(row, text="초마다", style="CardSub.TLabel").pack(side="left")
+        ttk.Label(row, text="초", style="CardSub.TLabel").pack(side="left")
         ttk.Checkbutton(r, text="빈 시간 직접 잡기 (날짜 하나만 고를 때 사용 권장)", variable=self.hwatch, style="Card.TCheckbutton",
                         command=self.set_hwatch).pack(anchor="w", pady=(0, 2))
         for b in (self.btn_catch_login, self.btn_catch, self.btn_stop):
