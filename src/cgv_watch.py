@@ -684,6 +684,26 @@ class SeatTaken(Exception):
     pass
 
 
+class Blocked(Exception):
+    """CGV가 '비정상적으로 접속해 이용이 제한됐어요' 화면으로 막음 (2026-12-17 처음 겪음)"""
+    pass
+
+
+BLOCK_WORDS = ("비정상적으로 CGV에 접속", "이용이 제한되었")
+
+
+def is_block_text(text):
+    return any(w in (text or "") for w in BLOCK_WORDS)
+
+
+def page_blocked(page):
+    """지금 화면이 CGV 이용 제한(차단) 화면인지 봅니다."""
+    try:
+        return is_block_text(page.evaluate("() => document.body ? document.body.innerText : ''"))
+    except Exception:
+        return False
+
+
 def has_login_cookie(page):
     """CGV 로그인 쿠키(accessToken)가 있는지 바로 확인합니다."""
     try:
@@ -874,9 +894,12 @@ def refresh(page, th, d, timeout_ms=6000, check_login=True):
     except ValueError:
         # 2026-12-08 0.5초 간격에서 2시간 넘게 'Expecting value'만 남았다 → 사이트가 대신 무엇을 보냈는지 남긴다
         try:
-            body = re.sub(r"\s+", " ", resp.text())[:160]
+            full = resp.text()
+            body = re.sub(r"\s+", " ", full)[:160]
         except Exception as e:
-            body = f"(본문 못 읽음: {e.__class__.__name__})"
+            full, body = "", f"(본문 못 읽음: {e.__class__.__name__})"
+        if resp.status == 403 and is_block_text(full):
+            raise Blocked(f"HTTP 403 이용 제한 화면")
         raise RuntimeError(f"상영표 대신 다른 응답이 왔어요 (HTTP {resp.status}): {body!r}") from None
     return (j.get("data") or []), logged_in
 
@@ -1665,6 +1688,23 @@ def query(job):
             ctx.close()
 
 
+def stop_blocked(page, why):
+    """CGV가 이용 제한 화면으로 막았을 때: 계속 두드리면 차단이 길어질 수 있어 감시를 멈추고 알립니다.
+    2026-12-17 회사 PC: 0.75초 간격으로 5시간 20분 조회한 뒤 403 → 20분 넘게 30초마다 다시 시도만 했다."""
+    print(f"\n[{now()}] ⛔ CGV가 이 컴퓨터의 접속을 막았어요 ({why}). 감시를 멈출게요.")
+    try:
+        import traceback
+        log_detail(f"  화면: {page_state(page)}\n" + traceback.format_exc())
+    except Exception:
+        pass
+    telegram("⛔ CGV가 '비정상 접속'으로 이용을 제한해서 감시를 멈췄어요. "
+             "한동안 이 컴퓨터에서 CGV에 접속하지 말고, 풀린 뒤 다시 켜 주세요.")
+    popup("CGV가 '비정상적으로 접속했다'며 이용을 제한했어요.\n"
+          "계속 접속하면 차단이 길어질 수 있어서 감시를 멈췄어요.\n\n"
+          "한동안 기다렸다가 크롬에서 cgv.co.kr이 정상으로 열리면 다시 켜 주세요.\n"
+          "오래 안 풀리면 고객센터(1544-1122)에 문의해 주세요.")
+
+
 def main(chosen=None, jobs=None):
     if chosen is None:              # 이 파일을 직접 실행한 경우: 마지막에 저장한 설정 그대로
         from cgv_gui import decrypt_pw
@@ -1983,7 +2023,13 @@ def main(chosen=None, jobs=None):
                         back_to_watch()
             except KeyboardInterrupt:
                 raise
+            except Blocked as e:
+                stop_blocked(page, e)
+                break
             except LoggedOut:
+                if page_blocked(page):
+                    stop_blocked(page, "로그인 화면에 이용 제한 표시")
+                    break
                 beep(3)
                 print(f"\n[{now()}] ⚠ 로그인이 풀렸어요. (다른 기기/브라우저에서 같은 아이디로 로그인하면 풀릴 수 있어요)")
                 telegram("⚠ CGV 로그인이 풀려서 감시가 멈췄어요. 컴퓨터에서 다시 로그인해 주세요.")   # 사용자 요청으로 유지
@@ -1996,6 +2042,9 @@ def main(chosen=None, jobs=None):
                     break
                 errors += 1
                 print(f"\n[{now()}] 오류({errors}): {e}")
+                if page_blocked(page):
+                    stop_blocked(page, e)
+                    break
                 # 간격을 짧게(예: 0.5초) 했을 때 CGV가 막기 시작하면 잠시 천천히 (2026-12-08 날짜 6개·0.5초로 바꾸며 추가)
                 err_times[:] = [t for t in err_times if time.time() - t < SLOW_WINDOW_SEC] + [time.time()]
                 if POLL_SEC < SLOW_POLL_SEC and len(err_times) >= SLOW_AFTER_ERRORS and time.time() >= slow_until[0]:
