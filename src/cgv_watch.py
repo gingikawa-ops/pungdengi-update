@@ -529,6 +529,12 @@ def seat_name(s):
     return f"{s['row']}{s['no']}"
 
 
+def seat_sort(name):
+    """'H12' 같은 좌석 이름을 열·번호 순으로 정렬하는 키."""
+    i = len(name.rstrip("0123456789"))
+    return (name[:i], int(name[i:] or 0))
+
+
 def time_tier(hhmm):
     """회차 시작 시각의 순위 (0 = 13~15시, 1 = 15시 이후). 예매 대상이 아니면 None."""
     for i, (lo, hi) in enumerate(TIME_TIERS):
@@ -1789,6 +1795,7 @@ def main(chosen=None, jobs=None):
                     CUR["site"] = CUR["date"] = None
             th, site = THEATERS[0], THEATERS[0]["site_no"]
             known, tried, recheck, seat_cache = st["known"], st["tried"], st["recheck"], st["cache"]
+            free_seen = st.setdefault("free", {})      # (날짜, 회차) -> 지난번 본 판매 가능 좌석 이름 (풀린 좌석 기록용)
             opened, announced, signal_seen, last_summary = st["opened"], st["announced"], st["signal"], st["summary"]
             st["cycle"] += 1
             cycle = st["cycle"]
@@ -1902,7 +1909,15 @@ def main(chosen=None, jobs=None):
                         if not CENTER_INFO:
                             update_center_info(seats)
                         pick, ok = pick_seats(seats, SEATS_N)
+                        # 기록용: 지난번 좌석표와 견줘 새로 풀린 좌석 (요청 없음, 이미 받은 좌석표만 씀)
+                        free_now = {seat_name(s) for s in ok}
+                        free_before = free_seen.get(key)
+                        free_seen[key] = free_now
                         if not pick:
+                            if free_before is not None and free_now - free_before:
+                                print(f"[{now()}] 🔓 풀린 좌석: {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} "
+                                      f"{', '.join(sorted(free_now - free_before, key=seat_sort))} "
+                                      f"(조건 밖, 남은 {fr}석)")
                             continue
                         sig = (key, tuple(s["loc"] for s in pick))
                         if DATE_BEFORE_SEAT:
