@@ -313,4 +313,4 @@ def build_settings(f, known_dates=(), old_signal=()):
             "date_before_seat": bool(f["date_before_seat"]), "beep_on": bool(f["beep_on"]),
             "max_bookings": max_bookings, "poll_sec": poll_sec, "login_id": f["login_id"].strip(),
             "login_pw": f["login_pw"], "save_login": bool(f["save_login"]), "voucher": bool(f.get("voucher")),
-            "direct_hold": bool(f.get("direct_hold"))}
+            "direct_hold": True}   # 자리 바로 잡기: 12/18 실제 확인 뒤 항상 켬

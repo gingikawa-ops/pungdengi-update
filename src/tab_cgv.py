@@ -179,7 +179,7 @@ class CgvTab(ttk.Frame):
         if fm.get("theater_name"):
             s.update(theater_name=fm["theater_name"], site_no=fm.get("site_no") or s.get("site_no"))
         s.update({k: fm[k] for k in ("movie_keyword", "screen_keyword", "seats_n", "row_priority", "center_first",
-                                     "date_before_seat", "beep_on", "max_bookings", "poll_sec", "voucher", "direct_hold") if k in fm})
+                                     "date_before_seat", "beep_on", "max_bookings", "poll_sec", "voucher") if k in fm})
         today = datetime.date.today().strftime("%Y%m%d")
         self.picked = {d for d in fm.get("dates", s.get("dates", [])) if d >= today}
         self.date_vars = {}
@@ -209,7 +209,7 @@ class CgvTab(ttk.Frame):
         self.later = U.autosave(self, [self.region, self.site, self.movie, self.screen, self.seats_n, self.rows,
                                        self.after_on, self.after_time, self.night_on, self.night_from, self.night_to,
                                        self.block, self.center, self.center_first, self.date_first, self.uid, self.pw,
-                                       self.save_login, self.beep, self.maxb, self.poll_sec, self.voucher, self.direct]
+                                       self.save_login, self.beep, self.maxb, self.poll_sec, self.voucher]
                                 + [v for t in self.tiers for v in t], self.save_form)
         self.after(150, self.poll)
 
@@ -351,9 +351,6 @@ class CgvTab(ttk.Frame):
         # 2026-12-18 깅이: 메가박스처럼 사 둔 IMAX 관람권으로 결제까지 (감시 목록의 모든 항목에 같이 적용)
         self.voucher = tk.BooleanVar(value=bool(s.get("voucher", False)))
         check(g, "IMAX 영화관람권으로 결제까지 자동 (0원일 때만, 안 되면 토스 QR)", self.voucher, 2)
-        # 2026-12-18 깅이: 네이버·팝콘처럼 요청을 바로 보내 더 빠르게 (실제 CGV에서 다 확인될 때까지 기본 끔)
-        self.direct = tk.BooleanVar(value=bool(s.get("direct_hold", False)))
-        check(g, "자리 바로 잡기 (시험) · 자리를 보면 화면보다 먼저 잡기 요청을 보내요", self.direct, 3)
         # 소리 알림은 전부 꺼서 체크박스도 숨김 (2026-12-01)
 
     # ----- 목록 -----
@@ -554,9 +551,9 @@ class CgvTab(ttk.Frame):
                 "center_first": self.center_first.get(), "date_before_seat": self.date_first.get(),
                 "beep_on": self.beep.get(), "max_bookings": self.maxb.get(), "poll_sec": self.poll_sec.get(),
                 "login_id": self.uid.get(), "login_pw": self.pw.get(), "save_login": self.save_login.get(),
-                "voucher": self.voucher.get(), "direct_hold": self.direct.get()}
+                "voucher": self.voucher.get()}
 
-    LOGIN_KEYS = ("login_id", "login_pw", "save_login", "voucher", "direct_hold")   # 목록 항목마다 두지 않고 화면 값을 함께 쓰는 것
+    LOGIN_KEYS = ("login_id", "login_pw", "save_login", "voucher")   # 목록 항목마다 두지 않고 화면 값을 함께 쓰는 것
 
     def job_form(self):
         """지금 화면의 설정을 목록에 담을 모양으로 (로그인 정보는 뺌). 잘못된 값이면 알리고 None."""

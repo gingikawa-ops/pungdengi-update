@@ -72,7 +72,7 @@ SEAT_PICK_TRIES = 3              # 좌석창에서 '이미 예매 중'이 뜨면
 PERSON_LABELS = ["일반", "성인"]   # 인원 선택에서 누를 종류 (앞에서부터 찾음)
 GO_TO_TOSS_QR = True             # 안내창 [결제하기] -> 결제수단 toss -> 전체 약관 동의 -> [N원 결제하기]
                                  # -> 토스 QR코드를 텔레그램으로 전송 (휴대폰으로 스캔해서 직접 결제)
-DIRECT_HOLD = False              # True: 자리를 보면 화면보다 먼저 '자리 잡기 요청'을 바로 보냄 (시험, 체크박스로 켬)
+DIRECT_HOLD = True               # 자리를 보면 화면보다 먼저 '자리 잡기 요청'을 바로 보냄 (12/18 실제 확인, 항상 켬. 안 되면 화면 방식으로 넘어감)
 VOUCHER = False                  # True: 결제 화면에서 IMAX 영화관람권을 인원수만큼 적용하고, 0원이면 결제까지 (안 되면 토스 QR로)
 QR_RESEND_MIN = 3                # QR을 보낸 뒤 결제를 기다리는 시간(분). 지나면 자리를 놓고 감시로 돌아감
 MAX_BOOKINGS = 1                 # 결제 완료 1건이면 끝 (0 = 끝없이 계속)
@@ -163,7 +163,7 @@ def use_job(s):
     global CENTER_BLOCK, CENTER_SEATS, CENTER_FIRST, DATE_BEFORE_SEAT, BEEP_ON, MAX_BOOKINGS, ROTATION, POLL_SEC
     global NIGHT_SKIP, VOUCHER, DIRECT_HOLD
     VOUCHER = bool(s.get("voucher"))
-    DIRECT_HOLD = bool(s.get("direct_hold"))
+    DIRECT_HOLD = True
     THEATERS = [{"name": s["theater_name"], "site_no": s["site_no"]}]
     MOVIE_KEYWORD, SCREEN_KEYWORD = s["movie_keyword"], s["screen_keyword"]
     DATES, SIGNAL_DATES = list(s["dates"]), list(s.get("signal_dates") or [])
