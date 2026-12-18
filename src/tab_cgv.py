@@ -179,13 +179,14 @@ class CgvTab(ttk.Frame):
         if fm.get("theater_name"):
             s.update(theater_name=fm["theater_name"], site_no=fm.get("site_no") or s.get("site_no"))
         s.update({k: fm[k] for k in ("movie_keyword", "screen_keyword", "seats_n", "row_priority", "center_first",
-                                     "date_before_seat", "beep_on", "max_bookings", "poll_sec") if k in fm})
+                                     "date_before_seat", "beep_on", "max_bookings", "poll_sec", "voucher") if k in fm})
         today = datetime.date.today().strftime("%Y%m%d")
         self.picked = {d for d in fm.get("dates", s.get("dates", [])) if d >= today}
         self.date_vars = {}
 
         U.page_header(self, "CGV 자동 예매",
-                      "아래 설정을 고르고 [감시 시작]을 누르면 자리를 잡고, 토스 결제 QR을 텔레그램으로 보내요. 결제는 직접 하세요.")
+                      "아래 설정을 고르고 [감시 시작]을 누르면 자리를 잡고, 토스 결제 QR을 텔레그램으로 보내요. "
+                      "IMAX 관람권 결제를 켜면 결제까지 해요.")
         body = ttk.Frame(self, style="Bg.TFrame")
         body.pack(fill="both", expand=True)
         r = U.Card(body, "실행").pack(side="right", fill="y", padx=(12, 0))
@@ -208,7 +209,7 @@ class CgvTab(ttk.Frame):
         self.later = U.autosave(self, [self.region, self.site, self.movie, self.screen, self.seats_n, self.rows,
                                        self.after_on, self.after_time, self.night_on, self.night_from, self.night_to,
                                        self.block, self.center, self.center_first, self.date_first, self.uid, self.pw,
-                                       self.save_login, self.beep, self.maxb, self.poll_sec]
+                                       self.save_login, self.beep, self.maxb, self.poll_sec, self.voucher]
                                 + [v for t in self.tiers for v in t], self.save_form)
         self.after(150, self.poll)
 
@@ -347,6 +348,9 @@ class CgvTab(ttk.Frame):
         lab(g, "결제 몇 건이면 끝낼지", 1)
         ttk.Spinbox(g, from_=0, to=10, textvariable=self.maxb, width=6).grid(row=1, column=1, sticky="w")
         lab(g, "  0 = 계속", 1, 2, True)
+        # 2026-12-18 깅이: 메가박스처럼 사 둔 IMAX 관람권으로 결제까지 (감시 목록의 모든 항목에 같이 적용)
+        self.voucher = tk.BooleanVar(value=bool(s.get("voucher", False)))
+        check(g, "IMAX 영화관람권으로 결제까지 자동 (0원일 때만, 안 되면 토스 QR)", self.voucher, 2)
         # 소리 알림은 전부 꺼서 체크박스도 숨김 (2026-12-01)
 
     # ----- 목록 -----
@@ -546,9 +550,10 @@ class CgvTab(ttk.Frame):
                 "row_priority": self.rows.get(), "center_block": self.block.get(), "center_seats": self.center.get(),
                 "center_first": self.center_first.get(), "date_before_seat": self.date_first.get(),
                 "beep_on": self.beep.get(), "max_bookings": self.maxb.get(), "poll_sec": self.poll_sec.get(),
-                "login_id": self.uid.get(), "login_pw": self.pw.get(), "save_login": self.save_login.get()}
+                "login_id": self.uid.get(), "login_pw": self.pw.get(), "save_login": self.save_login.get(),
+                "voucher": self.voucher.get()}
 
-    LOGIN_KEYS = ("login_id", "login_pw", "save_login")
+    LOGIN_KEYS = ("login_id", "login_pw", "save_login", "voucher")   # 목록 항목마다 두지 않고 화면 값을 함께 쓰는 것
 
     def job_form(self):
         """지금 화면의 설정을 목록에 담을 모양으로 (로그인 정보는 뺌). 잘못된 값이면 알리고 None."""
@@ -588,7 +593,8 @@ class CgvTab(ttk.Frame):
                 ("시간", time),
                 ("좌석", D.seat_rows(f, f["row_priority"], f["center_block"], f["center_seats"], warns,
                                    self.book.get(f["site_no"], hall))),
-                ("결제 · 감시", [("결제", "자리를 잡고 토스 QR을 텔레그램으로 보내요. 결제는 직접"),
+                ("결제 · 감시", [("결제", "IMAX 영화관람권으로 결제까지 (0원일 때만, 안 되면 토스 QR)" if self.voucher.get()
+                              else "자리를 잡고 토스 QR을 텔레그램으로 보내요. 결제는 직접"),
                              ("끝나는 때", "끝내지 않고 계속" if n == "0" else f"결제 {n}건이면 이 항목 끝"),
                              ("감시 간격", f"{f['poll_sec']}초"), ("소리 알림", "켜짐" if f["beep_on"] else "꺼짐")])], warns
 

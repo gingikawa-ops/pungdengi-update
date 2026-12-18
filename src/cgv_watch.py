@@ -72,6 +72,7 @@ SEAT_PICK_TRIES = 3              # 좌석창에서 '이미 예매 중'이 뜨면
 PERSON_LABELS = ["일반", "성인"]   # 인원 선택에서 누를 종류 (앞에서부터 찾음)
 GO_TO_TOSS_QR = True             # 안내창 [결제하기] -> 결제수단 toss -> 전체 약관 동의 -> [N원 결제하기]
                                  # -> 토스 QR코드를 텔레그램으로 전송 (휴대폰으로 스캔해서 직접 결제)
+VOUCHER = False                  # True: 결제 화면에서 IMAX 영화관람권을 인원수만큼 적용하고, 0원이면 결제까지 (안 되면 토스 QR로)
 QR_RESEND_MIN = 3                # QR을 보낸 뒤 결제를 기다리는 시간(분). 지나면 자리를 놓고 감시로 돌아감
 MAX_BOOKINGS = 1                 # 결제 완료 1건이면 끝 (0 = 끝없이 계속)
 POLL_SEC = 1.0                   # 날짜 하나 새로고침 간격(초)
@@ -138,7 +139,7 @@ def current_settings():
         "seats_n": SEATS_N, "row_priority": ROW_PRIORITY,
         "center_block": list(CENTER_BLOCK) if CENTER_BLOCK else None, "center_seats": list(CENTER_SEATS),
         "center_first": CENTER_FIRST, "date_before_seat": DATE_BEFORE_SEAT,
-        "beep_on": BEEP_ON, "max_bookings": MAX_BOOKINGS, "poll_sec": POLL_SEC,
+        "beep_on": BEEP_ON, "max_bookings": MAX_BOOKINGS, "poll_sec": POLL_SEC, "voucher": VOUCHER,
     }
 
 
@@ -159,7 +160,8 @@ def use_job(s):
     """설정 값을 프로그램 설정에 반영합니다 (감시 목록의 항목을 바꿀 때마다)."""
     global THEATERS, MOVIE_KEYWORD, SCREEN_KEYWORD, DATES, SIGNAL_DATES, TIME_TIERS, SEATS_N, ROW_PRIORITY
     global CENTER_BLOCK, CENTER_SEATS, CENTER_FIRST, DATE_BEFORE_SEAT, BEEP_ON, MAX_BOOKINGS, ROTATION, POLL_SEC
-    global NIGHT_SKIP
+    global NIGHT_SKIP, VOUCHER
+    VOUCHER = bool(s.get("voucher"))
     THEATERS = [{"name": s["theater_name"], "site_no": s["site_no"]}]
     MOVIE_KEYWORD, SCREEN_KEYWORD = s["movie_keyword"], s["screen_keyword"]
     DATES, SIGNAL_DATES = list(s["dates"]), list(s.get("signal_dates") or [])
@@ -1192,8 +1194,124 @@ def check_seat_taken_modal(page):
         pass
 
 
-def pay_with_toss(page, reason, seat_line):
-    """결제 전 확인 안내창 -> 결제 페이지 -> toss -> 약관 동의 -> 결제하기 -> 토스 QR 텔레그램 전송."""
+# ---- IMAX 영화관람권 결제 (2026-12-18 녹화로 확인한 결제 화면 /mpy/main) ----
+#   [CGV영화관람권/기프트콘] -> 창에서 관람권 체크(input[name=movGft], id mov-0, mov-1 …) -> [N원 적용하기]
+#   -> 최종결제금액 0원 -> 전체 약관 동의 -> [0원 결제하기] -> /mpy/purchase/… '결제완료'
+VOUCHER_OPEN_TEXT = "CGV영화관람권/기프트콘"
+
+VOUCHER_LIST_JS = """
+() => [...document.querySelectorAll('input[name="movGft"]')].filter(e => e.id && e.id !== 'mov-none').map(e => {
+  const l = document.querySelector('label[for="' + e.id + '"]');
+  return {id: e.id, imax: /IMAX/i.test(l ? l.innerText : ''), checked: e.checked, disabled: e.disabled,
+          vis: !!(l && l.getClientRects().length)};
+})
+"""
+
+# 화면에 보이는 '…원 결제하기' 버튼 글자와 최종결제금액. 딱 0원일 때만 그 버튼에 표시를 남겨요.
+ZERO_PAY_JS = """
+() => {
+  const norm = t => t.replace(/\\s+/g, ' ').trim();
+  const vis = e => e.getClientRects().length > 0 && !e.disabled;
+  document.querySelectorAll('[data-pd-pay]').forEach(e => e.removeAttribute('data-pd-pay'));
+  const b = [...document.querySelectorAll('button')].filter(x => vis(x) && /원\\s*결제하기$/.test(norm(x.textContent))).pop();
+  const m = norm(document.body.innerText).match(/최종\\s*결제\\s*금액\\s*([\\d,]+)\\s*원/);
+  const btn = b ? norm(b.textContent) : '';
+  const zero = /^0원\\s*결제하기$/.test(btn) && !!m && m[1] === '0';
+  if (zero) b.setAttribute('data-pd-pay', '1');
+  return {btn, total: m ? m[1] : null, zero};
+}
+"""
+
+ALERT_TEXT_JS = """
+() => [...document.querySelectorAll('.cgv-modal.modal-alert')].filter(e => e.getClientRects().length)
+  .map(e => e.innerText.replace(/\\s+/g, ' ').trim()).pop() || ''
+"""
+
+
+def close_voucher_modal(page):
+    try:
+        page.locator(".cgv-modal button.btn-close").last.click(timeout=2000)
+        page.wait_for_timeout(200)
+    except Exception:
+        pass
+
+
+def pay_with_voucher(page, n):
+    """IMAX 영화관람권 n장으로 결제. ('paid' 결제 완료 / 'check' 결제를 눌렀는데 완료 화면을 못 봄 / None 누르지 않음, 까닭)
+    최종결제금액이 0원일 때만 [0원 결제하기]를 딱 한 번 눌러요. 그 전에 뭔가 다르면 누르지 않고 까닭을 돌려줘요."""
+    if "IMAX" not in (SCREEN_KEYWORD or "").upper():
+        return None, "IMAX관이 아니라서 관람권을 쓰지 않았어요"
+    try:
+        page.locator("button", has_text=VOUCHER_OPEN_TEXT).first.click(timeout=5000)
+    except Exception:
+        return None, "[CGV영화관람권/기프트콘] 버튼을 못 찾았어요"
+    items, end = [], time.time() + 6
+    while time.time() < end:
+        items = [x for x in page.evaluate(VOUCHER_LIST_JS) if x["vis"]]
+        if items:
+            break
+        page.wait_for_timeout(100)
+    ok = [x for x in items if x["imax"] and (x["checked"] or not x["disabled"])]
+    if len(ok) < n:
+        close_voucher_modal(page)
+        return None, f"쓸 수 있는 IMAX 영화관람권이 {len(ok)}장이에요 (필요 {n}장)"
+    if any(x["checked"] and not x["imax"] for x in items):
+        close_voucher_modal(page)
+        return None, "IMAX가 아닌 관람권이 이미 골라져 있어요"
+    for x in ok:
+        now_on = [y for y in page.evaluate(VOUCHER_LIST_JS) if y["checked"]]
+        if len(now_on) >= n:
+            break
+        if any(y["id"] == x["id"] for y in now_on):
+            continue
+        page.locator(f'label[for="{x["id"]}"]').click(timeout=3000)
+        end = time.time() + 4           # 누르면 잠깐 잠겼다가(disabled) 체크돼요
+        while time.time() < end:
+            if any(y["id"] == x["id"] and y["checked"] for y in page.evaluate(VOUCHER_LIST_JS)):
+                break
+            page.wait_for_timeout(80)
+    on = [y for y in page.evaluate(VOUCHER_LIST_JS) if y["checked"]]
+    if len(on) != n or not all(y["imax"] for y in on):
+        close_voucher_modal(page)
+        return None, f"관람권을 {n}장 고르지 못했어요 ({len(on)}장)"
+    page.locator(".cgv-modal button", has_text="적용하기").last.click(timeout=4000)
+    st, end = {}, time.time() + 6
+    while time.time() < end:
+        st = page.evaluate(ZERO_PAY_JS)
+        if st["zero"] and not page.evaluate(VOUCHER_LIST_JS):
+            break
+        page.wait_for_timeout(100)
+    if not st.get("zero"):
+        return None, f"관람권을 적용했는데 0원이 아니에요 (최종결제금액 {st.get('total') or '?'}원 · 버튼 '{st.get('btn')}')"
+    res = page.evaluate(AGREE_ALL_JS)
+    page.wait_for_timeout(300)
+    if not page.evaluate("() => !!document.getElementById('chkAll')?.checked"):
+        return None, f"전체 약관 동의를 체크하지 못했어요 ({res})"
+    st = page.evaluate(ZERO_PAY_JS)         # 누르기 바로 전에 한 번 더 확인
+    if not st["zero"]:
+        return None, f"누르기 직전에 0원이 아니었어요 (버튼 '{st.get('btn')}')"
+    btn = page.locator('button[data-pd-pay="1"]')
+    btn.scroll_into_view_if_needed(timeout=3000)
+    btn.click(timeout=4000)                 # 딱 한 번. 이 뒤로는 다시 누르지 않아요
+    print(f"[{now()}] IMAX 영화관람권 {n}장 적용, 최종 0원 → [0원 결제하기]를 눌렀어요")
+    alert, end = "", time.time() + 25
+    while time.time() < end:
+        try:
+            if "/mpy/purchase/" in page.url or page.locator("h1", has_text="결제완료").count():
+                print(f"[{now()}] 🎉 결제완료 화면 확인 → {hide_private(page.url)[:80]}")
+                return "paid", ""
+            alert = page.evaluate(ALERT_TEXT_JS)
+            if alert:
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(200)
+    dump_debug(page, "voucher_pay")
+    return "check", alert[:120]
+
+
+def pay_with_toss(page, reason, seat_line, n=None):
+    """결제 전 확인 안내창 -> 결제 페이지 -> (관람권 결제) -> toss -> 약관 동의 -> 결제하기 -> 토스 QR 텔레그램 전송."""
     # 7) 안내창 [결제하기] -> 결제 페이지
     #    안내창이 뜨자마자 누르면 CGV가 예매 선택을 초기화해버려요 (실제 확인).
     #    안내창이 완전히 뜨고 뒤쪽 처리가 끝나도록 기다린 뒤, 실제 마우스 클릭으로 누릅니다.
@@ -1225,6 +1343,23 @@ def pay_with_toss(page, reason, seat_line):
         dump_debug(page, "payment_page")
         raise RuntimeError(f"결제 페이지가 제대로 안 열렸어요 (예매 정보가 초기화됨) → {st.get('url')}")
     page.wait_for_timeout(500)
+
+    if VOUCHER:
+        n = n or SEATS_N
+        try:
+            how, why = pay_with_voucher(page, n)
+        except Exception as e:      # [0원 결제하기]를 누르기 전에만 여기로 와요 (누른 뒤는 안에서 다 받음)
+            how, why = None, f"관람권 화면이 예상과 달랐어요 ({e.__class__.__name__}: {str(e)[:80]})"
+            dump_debug(page, "voucher")
+            close_voucher_modal(page)
+        if how == "paid":
+            return "paid"
+        if how == "check":
+            telegram(f"⚠ CGV 관람권 결제를 눌렀는데 완료 화면을 못 봤어요 ({reason})\n{seat_line}\n"
+                     + (f"화면 안내: {why}\n" if why else "") + "CGV 앱 예매내역을 확인해 주세요!")
+            return "check"
+        print(f"\n[{now()}] 관람권 결제를 하지 않았어요: {why} → 토스 QR로 넘어가요")
+        telegram(f"ℹ CGV 관람권 결제를 못 했어요: {why}\n토스 QR을 보낼게요.")
 
     # 8) 결제수단 toss
     res = page.evaluate(SELECT_TOSS_JS)
@@ -1749,7 +1884,7 @@ def _book(page, th, show, seats, reason="취소표", all_seats=None, prime_only=
                  f"컴퓨터에서 '결제 전 확인' 창의 [결제하기]를 누르고 결제를 마무리하세요!")
         return "sheet"
 
-    return pay_with_toss(page, reason, seat_line)
+    return pay_with_toss(page, reason, seat_line, len(seats))
 
 
 # ------------------------------ 메인 ------------------------------
@@ -2097,7 +2232,8 @@ def main(chosen=None, jobs=None):
                             f"{show['scnsrtTm'][:2]}:{show['scnsrtTm'][2:4]} "
                             f"{show.get('sbtdivNm', '')} {', '.join(seat_name(x) for x in pick)}")
                     if tried[sig] == 1:
-                        telegram(f"🔔 CGV 자리 발견! ({reason}) {when} → 예매 시도 중 (곧 QR 보내드릴게요)")
+                        telegram(f"🔔 CGV 자리 발견! ({reason}) {when} → 예매 시도 중 "
+                                 + ("(IMAX 관람권으로 결제할게요)" if VOUCHER else "(곧 QR 보내드릴게요)"))
                     try:
                         outcome = book(page, th, show, pick, reason, all_seats)
                         seat_cache.pop(key, None)
@@ -2111,6 +2247,9 @@ def main(chosen=None, jobs=None):
                                      f"(결제가 안 됐으면 감시는 계속돼요)")
                         elif outcome == "timeout":
                             note(f"⌛ {QR_RESEND_MIN}분 동안 결제가 안 돼서 자리를 놓아줬어요 ({when}). 감시를 다시 시작해요.")
+                        elif outcome == "check":
+                            beep(5)
+                            popup("관람권 결제를 눌렀는데 완료 화면을 못 봤어요.\nCGV 예매내역을 확인한 뒤 [확인]을 누르면 감시를 다시 시작해요.")
                         elif outcome == "sheet":
                             beep(5)
                             popup("결제 직전 안내창에서 멈췄어요. 결제를 마친 뒤 [확인]을 누르면 감시를 다시 시작해요.")
