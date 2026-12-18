@@ -312,4 +312,5 @@ def build_settings(f, known_dates=(), old_signal=()):
             "center_seats": center, "center_first": bool(f["center_first"]),
             "date_before_seat": bool(f["date_before_seat"]), "beep_on": bool(f["beep_on"]),
             "max_bookings": max_bookings, "poll_sec": poll_sec, "login_id": f["login_id"].strip(),
-            "login_pw": f["login_pw"], "save_login": bool(f["save_login"]), "voucher": bool(f.get("voucher"))}
+            "login_pw": f["login_pw"], "save_login": bool(f["save_login"]), "voucher": bool(f.get("voucher")),
+            "direct_hold": bool(f.get("direct_hold"))}

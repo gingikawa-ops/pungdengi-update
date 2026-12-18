@@ -72,6 +72,7 @@ SEAT_PICK_TRIES = 3              # 좌석창에서 '이미 예매 중'이 뜨면
 PERSON_LABELS = ["일반", "성인"]   # 인원 선택에서 누를 종류 (앞에서부터 찾음)
 GO_TO_TOSS_QR = True             # 안내창 [결제하기] -> 결제수단 toss -> 전체 약관 동의 -> [N원 결제하기]
                                  # -> 토스 QR코드를 텔레그램으로 전송 (휴대폰으로 스캔해서 직접 결제)
+DIRECT_HOLD = False              # True: 자리를 보면 화면보다 먼저 '자리 잡기 요청'을 바로 보냄 (시험, 체크박스로 켬)
 VOUCHER = False                  # True: 결제 화면에서 IMAX 영화관람권을 인원수만큼 적용하고, 0원이면 결제까지 (안 되면 토스 QR로)
 QR_RESEND_MIN = 3                # QR을 보낸 뒤 결제를 기다리는 시간(분). 지나면 자리를 놓고 감시로 돌아감
 MAX_BOOKINGS = 1                 # 결제 완료 1건이면 끝 (0 = 끝없이 계속)
@@ -139,7 +140,7 @@ def current_settings():
         "seats_n": SEATS_N, "row_priority": ROW_PRIORITY,
         "center_block": list(CENTER_BLOCK) if CENTER_BLOCK else None, "center_seats": list(CENTER_SEATS),
         "center_first": CENTER_FIRST, "date_before_seat": DATE_BEFORE_SEAT,
-        "beep_on": BEEP_ON, "max_bookings": MAX_BOOKINGS, "poll_sec": POLL_SEC, "voucher": VOUCHER,
+        "beep_on": BEEP_ON, "max_bookings": MAX_BOOKINGS, "poll_sec": POLL_SEC, "voucher": VOUCHER, "direct_hold": DIRECT_HOLD,
     }
 
 
@@ -160,8 +161,9 @@ def use_job(s):
     """설정 값을 프로그램 설정에 반영합니다 (감시 목록의 항목을 바꿀 때마다)."""
     global THEATERS, MOVIE_KEYWORD, SCREEN_KEYWORD, DATES, SIGNAL_DATES, TIME_TIERS, SEATS_N, ROW_PRIORITY
     global CENTER_BLOCK, CENTER_SEATS, CENTER_FIRST, DATE_BEFORE_SEAT, BEEP_ON, MAX_BOOKINGS, ROTATION, POLL_SEC
-    global NIGHT_SKIP, VOUCHER
+    global NIGHT_SKIP, VOUCHER, DIRECT_HOLD
     VOUCHER = bool(s.get("voucher"))
+    DIRECT_HOLD = bool(s.get("direct_hold"))
     THEATERS = [{"name": s["theater_name"], "site_no": s["site_no"]}]
     MOVIE_KEYWORD, SCREEN_KEYWORD = s["movie_keyword"], s["screen_keyword"]
     DATES, SIGNAL_DATES = list(s["dates"]), list(s.get("signal_dates") or [])
@@ -211,8 +213,16 @@ CINEMA_URL = BASE + "/cnm/movieBook/cinema"
 SEAT_JS = """
 async ({site, d, scns, seq}) => {
   const r = await fetch(`/api/v1/booking/searchIfSeatData?coCd=A420&siteNo=${site}&scnYmd=${d}&scnsNo=${scns}&scnSseq=${seq}`, {credentials: 'include'});
-  const j = JSON.parse(await r.text());
+  const text = await r.text();
+  const j = JSON.parse(text);
+  // 바로 잡기용: 이 회차의 마지막 좌석 응답 원문을 창 안에 둔다 (잡은 뒤 화면을 이어 갈 때만 꺼내 씀, 최근 12개)
+  const keep = window.__pdSeatRaw || (window.__pdSeatRaw = new Map());
+  const k = d + '_' + scns + '_' + seq;
+  keep.delete(k);
+  keep.set(k, text);
+  if (keep.size > 12) keep.delete(keep.keys().next().value);
   return j.data.items[0].seats.map(x => ({
+    sb: x.sbordNo, area: x.seatAreaNo, zone: x.szoneNo, no_s: String(x.seatNo),
     row: x.seatRowNm, no: +x.seatNo, loc: x.seatLocNo,
     kind: x.stkndCd, stus: x.seatStusCd, sale: x.seatSaleYn,
     lp: x.leftPwayYn, rp: x.rghtPwayYn,
@@ -1618,12 +1628,202 @@ def wait_active_more(page, before, ms=300):
         page.wait_for_timeout(25)
 
 
-def book(*a, **k):
+# ----------------------------- 자리 바로 잡기 (시험) -----------------------------
+# 2026-12-18 깅이: "네이버 팝콘 방식에서 수용할 거는 수용해서 더 속도 빠르게".
+# 화면으로는 회차 → 인원 → 배치도 → 좌석 → [선택완료]까지 1.3~3초가 걸리는데, 자리를 실제로 잡는 건
+# [선택완료] 때 나가는 요청 하나(seatTempPrmp)다 (12/18 12:00·12:06 실험 기록으로 확인: 약 5분 잡힘).
+# → 자리를 본 순간 그 요청을 같은 모양으로 한 번 먼저 보내 자리를 잡고, 그다음 화면을 평소대로 이어 간다.
+#   화면을 이어 갈 때: 잡기 전 좌석표를 화면에 그대로 보여 주고(내가 잡은 자리가 '팔림'으로 보이지 않게),
+#   화면이 보내는 같은 자리의 잡기 요청에는 아까 받은 진짜 응답을 돌려준다 (서버에는 잡기 요청이 한 번만 감).
+# 요청은 자리를 볼 때 한 번뿐이고(다시 보내지 않음), 안 되면 예전처럼 화면으로 한다.
+CUSGD = ["02"]         # 회원 등급 값
+CUST = [None]          # 회원 번호 (사이트가 보내는 요청 주소에서 읽음. 기록에 남기지 않음)
+HELD = [None]          # 바로 잡은 자리: {"locs", "resp", "raw", "until"}
+DIRECT_OFF = [False]   # 잡은 뒤 화면 이어 가기가 안 되면 이 실행에선 바로 잡기를 끔
+
+HOLD_JS = """
+async (body) => {
+  const t0 = performance.now();
+  try {
+    const r = await fetch('/api/v1/content/seatTemp/seatTempPrmp', {
+      method: 'POST', credentials: 'include',
+      headers: {'accept': 'application/json', 'content-type': 'application/json'},
+      body: JSON.stringify(body)});
+    return {status: r.status, text: await r.text(), ms: Math.round(performance.now() - t0)};
+  } catch (e) {
+    return {status: 0, text: String(e), ms: Math.round(performance.now() - t0)};
+  }
+}
+"""
+
+
+CUST_JS = """
+() => {
+  for (const st of [sessionStorage, localStorage]) {
+    for (let i = 0; i < st.length; i++) {
+      const m = /"custNo"\\s*:\\s*"(\\d{5,})"/.exec(st.getItem(st.key(i)) || '');
+      if (m) return m[1];
+    }
+  }
+  return null;
+}
+"""
+
+
+def watch_cust(page):
+    """사이트가 보내는 요청 주소의 custNo(회원 번호)를 한 번 읽어 둡니다 (바로 잡기 요청에 필요)."""
+    def grab(r):
+        try:
+            if CUST[0] is None and "custNo=" in r.url:
+                m = re.search(r"[?&]custNo=(\d+)", r.url)
+                if m:
+                    CUST[0] = m.group(1)
+            if "cusgdCd=" in r.url:           # 회원 등급 값 (좌석 화면이 보내는 주소에 있음. 못 보면 12/18 기록의 02)
+                m = re.search(r"[?&]cusgdCd=(\w+)", r.url)
+                if m:
+                    CUSGD[0] = m.group(1)
+                    if CUST[0]:
+                        page.remove_listener("request", grab)
+        except Exception:
+            pass
+    try:
+        page.on("request", grab)
+    except Exception:
+        pass
+
+
+def direct_hold(page, show, seats):
+    """자리 잡기 요청을 바로 한 번 보냅니다. 잡혔으면 True (HELD에 적어 둠), 아니면 False (화면으로 진행)."""
+    if not DIRECT_HOLD or DIRECT_OFF[0]:
+        return False
+    if not CUST[0]:
+        try:        # 아직 주소에서 못 읽었으면 창 저장소에서 한 번 찾아본다
+            CUST[0] = page.evaluate(CUST_JS) or None
+        except Exception:
+            pass
+    if not CUST[0] or any(not s.get(k) for s in seats for k in ("sb", "area", "zone", "no_s", "row", "loc")):
+        print(f"[{now()}] ⚡ (바로 잡기) 건너뜀: {'회원 번호를 아직 못 읽음' if not CUST[0] else '좌석 값이 모자람'} → 화면으로 해요")
+        return False
+    site = THEATERS[0]["site_no"]
+    body = {"coCd": "A420", "bymd": "", "mbltNo": "", "siteNo": site, "scnYmd": show["scnYmd"],
+            "scnsNo": show["scnsNo"], "scnSseq": str(show["scnSseq"]), "movAtktNo": "", "custNo": CUST[0],
+            "cusgdCd": CUSGD[0], "nmbrCrtfNo": "", "smsCrtfSno": "", "sachlCd": "10", "atktChnlCd": "03",
+            "sachlTypCd": "01", "rtctlScopCd": "08",
+            "seatPrmpDataList": [{"seatRowNm": s["row"], "seatNo": s["no_s"], "seatLocNo": s["loc"],
+                                  "sbordNo": s["sb"], "seatAreaNo": s["area"], "szoneNo": s["zone"]} for s in seats]}
+    names = ", ".join(seat_name(s) for s in seats)
+    try:
+        res = page.evaluate(HOLD_JS, body)
+        data = (json.loads(res["text"]).get("data") or {}) if res.get("status") == 200 else {}
+    except Exception as e:
+        print(f"[{now()}] ⚡ (바로 잡기) {names} → 요청 실패 ({str(e)[:80]}) → 화면으로 해요")
+        return False
+    got = {x.get("seatLocNo") for x in data.get("reservedSeatDataList") or []}
+    if str(data.get("resultCode")) != "0" or not data.get("movAtktNo") or got != {s["loc"] for s in seats}:
+        print(f"[{now()}] ⚡ (바로 잡기) {names} → 안 잡힘 ({res.get('ms')}ms, 상태 {res.get('status')}, "
+              f"답: {hide_private(res.get('text') or '')[:200]}) → 화면으로 해요")
+        return False
+    raw = None
+    try:
+        raw = page.evaluate("k => (window.__pdSeatRaw && window.__pdSeatRaw.get(k)) || null",
+                            f"{show['scnYmd']}_{show['scnsNo']}_{show['scnSseq']}")
+    except Exception:
+        pass
+    until = str(data.get("seatTempPrmpLimitDt") or "")
+    HELD[0] = {"locs": {s["loc"] for s in seats}, "resp": res["text"], "raw": raw, "until": until, "names": names,
+               "seq": str(show["scnSseq"]), "scns": str(show["scnsNo"])}
+    bmark(f"바로 잡기({res.get('ms')}ms)")
+    print(f"[{now()}] ⚡ (바로 잡기) {names} → 잡았어요 ({res.get('ms')}ms"
+          + (f", {until[8:10]}:{until[10:12]}:{until[12:14]}까지" if len(until) >= 14 else "") + ") → 화면을 이어 가요")
+    return True
+
+
+def held_routes(page, on):
+    """잡은 자리로 화면을 이어 가는 동안: 좌석표는 잡기 전 것을, 같은 자리의 잡기 요청에는 받은 응답을 돌려줍니다."""
+    pats = ("**/api/v1/booking/searchIfSeatData**", "**/api/v1/content/seatTemp/seatTempPrmp**",
+            "**/api/v1/booking/searchMovScnInfo**")
+    if not on:
+        for pat in pats:
+            try:
+                page.unroute(pat)
+            except Exception:
+                pass
+        return
+    h = HELD[0]
+
+    def seat_data(route):
+        try:
+            if h.get("raw"):
+                return route.fulfill(status=200, content_type="application/json", body=h["raw"])
+        except Exception:
+            pass
+        route.fallback()
+
+    def prmp(route):
+        try:
+            want = {x.get("seatLocNo") for x in json.loads(route.request.post_data or "{}").get("seatPrmpDataList") or []}
+            if want == h["locs"]:
+                h["used"] = True
+                return route.fulfill(status=200, content_type="application/json", body=h["resp"])
+        except Exception:
+            pass
+        route.fallback()
+    def scn_info(route):
+        # 내가 잡아서 남은 좌석이 0이 된 회차를 화면이 '매진'으로 막지 않게, 잡은 수만큼 더해 보여 준다 (미확인: 12/18)
+        try:
+            resp = route.fetch()
+            j = json.loads(resp.text())
+            for x in j.get("data") or []:
+                if str(x.get("scnSseq")) == h["seq"] and str(x.get("scnsNo")) == h["scns"] and x.get("frSeatCnt") is not None:
+                    x["frSeatCnt"] = str(int(x["frSeatCnt"]) + len(h["locs"]))
+            return route.fulfill(status=resp.status, content_type="application/json", body=json.dumps(j, ensure_ascii=False))
+        except Exception:
+            pass
+        try:
+            route.fallback()
+        except Exception:
+            pass
+    page.route(pats[0], seat_data)
+    page.route(pats[1], prmp)
+    page.route(pats[2], scn_info)
+
+
+def book(page, th, show, seats, *a, **k):
+    """자리를 잡으러 갑니다. '바로 잡기'가 켜져 있으면 요청을 먼저 한 번 보내고, 화면은 그 뒤에 이어 갑니다."""
     BOOK_T[0] = time.time()
     BOOK_MARKS.clear()
     if FOUND_T[0]:
         BOOK_MARKS.append(f"(발견→진입 {BOOK_T[0] - FOUND_T[0]:.2f})")
         FOUND_T[0] = None
+    HELD[0] = None
+    if direct_hold(page, show, seats):
+        try:
+            held_routes(page, True)
+        except Exception as e:
+            print(f"[{now()}] ⚡ (바로 잡기) 화면 이어 가기 준비 실패: {str(e)[:100]}")
+    try:
+        return book_ui(page, th, show, seats, *a, **k)
+    except BaseException as e:
+        if HELD[0] and not HELD[0].get("done") and not isinstance(e, (KeyboardInterrupt, SystemExit)):
+            h = HELD[0]
+            DIRECT_OFF[0] = True
+            u = h["until"]
+            msg = (f"⚠ CGV 바로 잡기: {h['names']} 자리는 잡았는데 화면을 결제까지 이어 가지 못했어요 ({str(e)[:120]}). "
+                   + (f"자리는 {u[8:10]}:{u[10:12]}쯤 풀려요. " if len(u) >= 14 else "자리는 몇 분 뒤 풀려요. ")
+                   + "이번 실행에선 바로 잡기를 끄고 예전 방식으로 해요.")
+            print(f"\n[{now()}] {msg}")
+            try:
+                telegram(msg)
+            except Exception:
+                pass
+        raise
+    finally:
+        if HELD[0]:
+            held_routes(page, False)
+            HELD[0] = None
+
+
+def book_ui(*a, **k):
     NET[0] = NetWatch(a[0] if a else k["page"])
     try:
         return _book(*a, **k)
@@ -1762,6 +1962,9 @@ def _book(page, th, show, seats, reason="취소표", all_seats=None, prime_only=
 
     # 고른 자리가 지금 화면에서 못 누르는 자리면(한 칸 띄우기 금지 등) 누를 수 있는 자리 중에서 다시 고르기
     enabled = set(info["enabled"])
+    if HELD[0] and any(s["loc"] not in enabled for s in seats):
+        # 바로 잡은 자리는 다른 자리로 바꾸지 않는다 (바꾸면 자리를 두 번 잡게 됨)
+        raise RuntimeError("바로 잡은 자리가 배치도에서 눌러지지 않아요")
     if any(s["loc"] not in enabled for s in seats) and all_seats:
         usable = [x for x in all_seats if x["loc"] in enabled]
         new_pick, _ = pick_seats(usable, len(seats), prime_only=prime_only)
@@ -1860,6 +2063,9 @@ def _book(page, th, show, seats, reason="취소표", all_seats=None, prime_only=
             st = page_state(page)
             raise RuntimeError(f"선택완료 후 결제하기 버튼이 안 나왔어요 → {st.get('url')} / 팝업: {st.get('modals')}")
 
+        if HELD[0]:
+            page.evaluate(CLOSE_TAKEN_POPUP_JS)
+            raise RuntimeError("바로 잡은 자리인데 [선택완료]에서 '이미 예매 중'이 떴어요")
         # 다른 사람이 먼저 잡은 자리
         taken.update(a["loc"] for a in active)
         page.evaluate(CLOSE_TAKEN_POPUP_JS)
@@ -1887,6 +2093,10 @@ def _book(page, th, show, seats, reason="취소표", all_seats=None, prime_only=
     print(f"[{now()}] ✅ '{pay.get('text')}' 클릭 완료"
           + (" → '결제 전 확인해 주세요' 안내창 (좌석 잡힘)" if sheet else f" → {page.url}"))
     print(f"[{now()}] {bmarks_line()}")
+    if HELD[0]:
+        HELD[0]["done"] = True      # 결제 직전까지 이어 갔음 (이 뒤의 문제는 바로 잡기 탓이 아님)
+        print(f"[{now()}] ⚡ (바로 잡기) 화면 이어 가기 성공"
+              + ("" if HELD[0].get("used") else " (화면이 잡기 요청을 따로 보내지 않았어요)"))
     if NET[0]:
         NET[0].dump(BOOK_T[0])      # 좌석을 잡은 뒤, 크롬이 닫히기 전에 응답까지 읽어 둔다 (12/18: 끝난 뒤엔 응답을 못 읽었음)
     BOOK_MARKS.clear()      # 뒤(토스 QR 등)에서 멈춰도 같은 줄을 또 남기지 않게
@@ -1981,6 +2191,7 @@ def main(chosen=None, jobs=None):
     keep_awake(True)
     with sync_playwright() as p:
         ctx, page = launch(p)
+        watch_cust(page)
         ctx.on("close", lambda *_: BROWSER_CLOSED.__setitem__("v", True))
         safe_goto(page, CINEMA_URL)
         jobs = jobs or [chosen]
