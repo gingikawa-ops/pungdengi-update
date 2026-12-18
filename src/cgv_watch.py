@@ -2469,13 +2469,13 @@ def main(chosen=None, jobs=None):
                         if outcome == "paid":
                             st["done"] += 1
                             beep(5)
-                            note(f"🎉 결제 완료! {when} (지금까지 {st['done']}건)\n"
+                            telegram(f"🎉 결제 완료! {when} (지금까지 {st['done']}건)\n"   # 깅이 12/18: 결제 성공·실패도 알림
                                      f"CGV 앱에서 예매 내역을 꼭 확인하세요.")
                         elif outcome == "left":
-                            note(f"ℹ 토스 화면이 넘어갔어요 ({when}). 결제됐는지 CGV 앱에서 확인해 주세요. "
+                            telegram(f"ℹ 토스 화면이 넘어갔어요 ({when}). 결제됐는지 CGV 앱에서 확인해 주세요. "
                                      f"(결제가 안 됐으면 감시는 계속돼요)")
                         elif outcome == "timeout":
-                            note(f"⌛ {QR_RESEND_MIN}분 동안 결제가 안 돼서 자리를 놓아줬어요 ({when}). 감시를 다시 시작해요.")
+                            telegram(f"❌ 결제 실패: {QR_RESEND_MIN}분 동안 결제가 안 돼서 자리를 놓아줬어요 ({when}). 감시를 다시 시작해요.")
                         elif outcome == "check":
                             beep(5)
                             popup("관람권 결제를 눌렀는데 완료 화면을 못 봤어요.\nCGV 예매내역을 확인한 뒤 [확인]을 누르면 감시를 다시 시작해요.")
