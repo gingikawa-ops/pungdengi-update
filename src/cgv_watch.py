@@ -1336,13 +1336,21 @@ def bmarks_line():
     return "⏱ 단계별 시간(진입부터 초): " + ", ".join(BOOK_MARKS)
 
 
+PRIVATE_KEY = re.compile(r'("?(?:[A-Za-z]*(?:[Nn]m|[Nn]ame|[Tt]el|[Pp]hone|[Hh]p|[Mm]obl|[Bb]irth|[Bb]rdy|[Ee]mail|[Cc]ard|[Cc]rd|[Aa]cct|[Pp]w|[Pp]wd|[Tt]oken|[Ss]sn|[Jj]umin|[Mm]br[Nn]o)[A-Za-z]*)"?\s*[:=]\s*)("[^"]*"|[^,&}\s]*)')
+
+
+def hide_private(text):
+    """요청·응답 글에서 이름·전화·생일·이메일·카드·비밀번호·토큰처럼 보이는 값을 *** 로 바꿉니다 (영화·관 이름도 가려질 수 있음)."""
+    return PRIVATE_KEY.sub(lambda m: m.group(1) + ('"***"' if m.group(2).startswith('"') else "***"), text or "")
+
+
 class NetWatch:
     """예매하는 동안 사이트 API 요청(fetch/xhr, 주소에 /api/)이 진행 중인지 지켜봅니다.
     2026-12-10 08:16: 인원 버튼을 누르고 300ms 뒤 [선택]을 눌렀더니 좌석창이 인원 0명으로 열려
     닫고 다시 여느라 3초를 잃고 자리를 놓쳤다. 이제 인원을 누른 뒤 사이트 요청이 끝날 때까지 보고 [선택]을 누른다."""
 
     def __init__(self, page):
-        self.page, self.live, self.done = page, {}, []
+        self.page, self.live, self.done, self.all = page, {}, [], []
         try:
             self.host = (re.match(r"https?://([^/:]+)", page.url) or [None, ""])[1]
         except Exception:
@@ -1365,6 +1373,42 @@ class NetWatch:
         try:
             if r.resource_type in ("fetch", "xhr") and self._mine(r.url):
                 self.live[r] = time.time()
+                self.all.append((time.time(), r))      # 바로 보내기 연구용 원문 기록 (예매 끝난 뒤에 읽음)
+        except Exception:
+            pass
+
+    def dump(self, t0):
+        """예매 동안 사이트가 보낸 /api/ 요청·응답 원문을 화면기록에 남깁니다 (예매가 끝난 뒤라 속도와 상관없음).
+        2026-12-18 깅이 "네이버·팝콘 방식에서 수용할 건 수용해서 더 빠르게": 좌석을 잡는 요청을 화면 없이
+        바로 보내려면 실제 요청 모양이 필요해서 남긴다. 이름·전화·생일·카드 같은 값은 가린다."""
+        import os
+        out = []
+        for t, r in self.all:
+            item = {"t": round(t - t0, 3), "method": r.method,
+                    "url": re.sub(r"^https?://[^/]+", "", r.url)}
+            try:
+                if r.post_data:
+                    item["body"] = hide_private(r.post_data)[:4000]
+                item["req_headers"] = {k: v for k, v in r.headers.items()
+                                       if k.lower() not in ("cookie", "authorization") and not k.startswith(":")}
+                resp = r.response()
+                if resp:
+                    item["status"] = resp.status
+                    try:
+                        item["resp"] = hide_private(resp.text())[:3000]
+                    except Exception:
+                        pass
+            except Exception as e:
+                item["err"] = repr(e)[:200]
+            out.append(item)
+        if not out:
+            return
+        try:
+            os.makedirs("화면기록", exist_ok=True)
+            path = os.path.join("화면기록", f"CGV_{datetime.datetime.now():%Y%m%d_%H%M%S}_예매요청기록.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"marks": list(BOOK_MARKS), "requests": out}, f, ensure_ascii=False, indent=1)
+            print(f"[{now()}] (확인용) 예매 중 요청 {len(out)}개를 기록했어요 → {path}")
         except Exception:
             pass
 
@@ -1438,6 +1482,7 @@ def book(*a, **k):
         raise
     finally:
         NET[0].close()
+        NET[0].dump(BOOK_T[0])
         NET[0] = None
 
 
