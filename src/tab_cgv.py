@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ import job_detail as D
 import ui_common as U
 
 SRC_DIR = Path(__file__).resolve().parent
+SPECIAL_HALL = re.compile(r"IMAX|4DX|SCREENX", re.I)     # 상영관 목록에 남길 특별관 (일반관은 안 보여 줌)
 MARK = "@@CGV "      # 하위 프로세스가 목록을 돌려줄 때 줄 앞에 붙이는 표시
 
 
@@ -273,7 +275,7 @@ class CgvTab(ttk.Frame):
         lab(g, "상영관", 1)
         self.cb_screen = ttk.Combobox(g, textvariable=self.screen, width=34)
         self.cb_screen.grid(row=1, column=1, sticky="w")
-        lab(g, "관을 고르면 좌석 추천값을 채워요. 비우면 전체", 1, 2, True)
+        lab(g, "IMAX·4DX·SCREENX 관만 보여요. 고르면 좌석 추천값을 채워요", 1, 2, True)
         self.cb_screen.bind("<<ComboboxSelected>>", lambda e: self.fill_seats())
         for ev in ("<<ComboboxSelected>>", "<FocusOut>"):
             self.cb_movie.bind(ev, lambda e: self.draw_dates())
@@ -392,8 +394,12 @@ class CgvTab(ttk.Frame):
         shows = [x for v in self.loaded()["shows"].values() for x in v]
         self.cb_movie["values"] = sorted({m for m, _ in shows if m})
         halls = {c for _, c in shows if c} | self.book.names(self.site_no())
-        self.cb_screen["values"] = [""] + sorted(halls, key=lambda n: (
+        # 2026-12-18 깅이: 일반관은 예매 안 함 → IMAX·4DX·SCREENX 관만 보여 주고, 다른 관이면 IMAX관으로
+        halls = {n for n in halls if SPECIAL_HALL.search(n)} or {"IMAX관"}
+        self.cb_screen["values"] = sorted(halls, key=lambda n: (
             int("".join(takewhile(str.isdigit, n)) or 0) or 99, n))
+        if not SPECIAL_HALL.search(self.screen.get()):
+            self.screen.set(next((n for n in self.cb_screen["values"] if "IMAX" in n.upper()), "IMAX관"))
         self.draw_dates()
 
     def draw_dates(self):

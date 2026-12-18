@@ -135,30 +135,69 @@ def read_share(p):
         return 0.0, None
 
 
+def read_share_times(p):
+    """(설정, 항목별 바꾼 시각). 항목별 시각이 없는 옛 파일은 모든 항목을 saved_at으로 본다."""
+    t, st = read_share(p)
+    if st is None:
+        return None, {}
+    try:
+        kt = json.loads(p.read_text(encoding="utf-8")).get("key_times") or {}
+    except Exception:
+        kt = {}
+    return st, {k: float(kt.get(k, t)) for k in st}
+
+
+def write_share(st, kt):
+    SHARE.mkdir(exist_ok=True)
+    my_share().write_text(json.dumps({"saved_at": max(kt.values(), default=0.0), "settings": st, "key_times": kt},
+                                     ensure_ascii=False, indent=1), encoding="utf-8", newline="\n")
+
+
 def export_shared(d):
-    """내 설정을 공유 파일로. 내용이 바뀐 때만 쓴다."""
+    """내 설정을 공유 파일로. 내용이 바뀐 때만 쓴다.
+    2026-12-18: 예전엔 파일 하나에 시각 하나라, 집 PC가 네이버 값 하나만 바꿔 저장해도 그 시각으로
+    옛 CGV 설정까지 '더 새 것'이 돼 회사 PC의 CGV 설정을 덮었다. 이제 항목(cgv_form, 네이버 값 …)마다
+    실제로 바뀐 시각을 따로 적는다."""
     import time
     if not (APP_DIR / ".git").exists():
         return
-    pub = public(d)
-    if read_share(my_share())[1] == json.loads(json.dumps(pub)):
+    pub = json.loads(json.dumps(public(d)))
+    old, old_kt = read_share_times(my_share())
+    if old == pub:
         return
-    SHARE.mkdir(exist_ok=True)
-    my_share().write_text(json.dumps({"saved_at": time.time(), "settings": pub}, ensure_ascii=False, indent=1),
-                          encoding="utf-8", newline="\n")
+    now = time.time()
+    old = old or {}
+    write_share(pub, {k: (old_kt[k] if k in old and old[k] == v else now) for k, v in pub.items()})
+
+
+def running_shares():
+    """다른 PC가 켜 둔 동안 logs/<PC> 브랜치에 올린 공유 설정 (실행기가 켤 때 받아 둔 것). 끄기 전이라 main엔 아직 없는 값."""
+    d = APP_DIR / ".git" / "공유설정_실행중"
+    return [p for p in d.glob("*.json") if p.name != my_share().name] if d.is_dir() else []
 
 
 def import_shared(d):
-    """다른 컴퓨터가 더 나중에 바꾼 설정이 있으면 받는다. (받은 설정, 어느 컴퓨터) 또는 None"""
+    """다른 컴퓨터가 더 나중에 바꾼 설정 항목이 있으면 그 항목만 받는다. (받은 설정, 어느 컴퓨터들, 항목별 시각) 또는 None"""
     import shutil
-    mine = read_share(my_share())[0]
-    best = max(((*read_share(p), p.stem) for p in SHARE.glob("*.json") if p != my_share()),
-               key=lambda x: x[0], default=(0.0, None, ""))
-    if best[1] is None or best[0] <= mine:
+    mine, mine_kt = read_share_times(my_share())
+    mine_t = read_share(my_share())[0]
+    best = {}           # 항목 → (시각, 값, 어디서)
+    for p in [p for p in SHARE.glob("*.json") if p != my_share()] + running_shares():
+        st, kt = read_share_times(p)
+        for k, v in (st or {}).items():
+            if kt[k] > best.get(k, (0.0,))[0]:
+                best[k] = (kt[k], v, p.stem)
+    take = {k: b for k, b in best.items() if b[0] > mine_kt.get(k, mine_t)}
+    if not take:
         return None
     if SETTINGS.exists():
         shutil.copy(SETTINGS, SETTINGS.with_name("예매도우미_설정_백업.json"))
-    return merge_shared(d, best[1]), best[2], best[0]
+    kt = dict(mine_kt)
+    kt.update({k: b[0] for k, b in take.items()})
+    out = dict(d)          # 안 받은 항목은 이 PC 값 그대로
+    for k, b in take.items():
+        out[k] = merge_shared(d[k], b[1]) if isinstance(b[1], dict) and isinstance(d.get(k), dict) else b[1]
+    return out, sorted({b[2] for b in take.values()}), kt
 
 
 def work_dir(name):
@@ -190,8 +229,9 @@ def load_settings():
         if got:
             d = got[0]
             SETTINGS.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-            my_share().write_text(json.dumps({"saved_at": got[2], "settings": public(d)}, ensure_ascii=False, indent=1),
-                                  encoding="utf-8", newline="\n")
+            pub = json.loads(json.dumps(public(d)))
+            kt, t0 = got[2], read_share(my_share())[0]
+            write_share(pub, {k: kt.get(k, t0) for k in pub})
     except Exception:
         pass            # 공유 설정에 문제가 있어도 이 PC 설정으로 켠다
     return d
@@ -205,6 +245,26 @@ def save_settings(d):
         pass
 
 
+def calm_wheel(root):
+    """2026-12-18 깅이: CGV 상영관을 고른 뒤 화면을 휠로 내리면 상영관이 바뀌었다.
+    윈도우 Tk는 휠을 '포커스가 있는 칸'에 보내고, 고르는 칸(Combobox)·숫자 칸(Spinbox)은 휠로 값을 바꾼다.
+    → 고르는 칸·숫자 칸은 휠로 값이 안 바뀌게(휠은 화면 스크롤로만), 빈 곳을 누르면 칸에서 포커스를 뺀다."""
+    for cls in ("TCombobox", "TSpinbox", "Spinbox"):
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                root.bind_class(cls, ev, lambda e: None)
+            except tk.TclError:
+                pass
+
+    def click(e):
+        try:
+            if e.widget.winfo_class() not in ("TEntry", "Entry", "TCombobox", "TSpinbox", "Spinbox", "Text", "Listbox"):
+                e.widget.winfo_toplevel().focus_set()
+        except Exception:
+            pass
+    root.bind_all("<Button-1>", click, add="+")
+
+
 def setup_style(root):
     """sv_ttk(윈도우11 느낌) 위에 풍뎅이 색·글꼴을 입힌다."""
     global SCALE
@@ -213,6 +273,7 @@ def setup_style(root):
     except tk.TclError:
         pass
     load_fonts()
+    calm_wheel(root)
     try:
         import sv_ttk
         sv_ttk.set_theme("light", root)
