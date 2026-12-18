@@ -813,6 +813,14 @@ def ensure_login(page):
 
 
 # ------------------------- 극장별 예매 화면 -------------------------
+API_STATUS_JS = """
+async (url) => {
+  const r = await fetch(url, {credentials: 'include'});
+  return {status: r.status, text: await r.text()};
+}
+"""
+
+
 def is_sched_response(resp, site_no, d):
     u = resp.url
     return ("searchMovScnInfo" in u and f"siteNo={site_no}" in u
@@ -926,7 +934,13 @@ def ensure_view(page, th, d):
     """예매하려는 극장·날짜가 화면에 떠 있게 합니다."""
     if CUR["site"] == th["site_no"] and CUR["date"] == d:
         return
-    refresh(page, th, d)
+    try:
+        refresh(page, th, d)
+    except DateNotOpen:
+        # 12/18: 방금 열린 날짜는 직접 물어봐서 찾았기 때문에 화면에 날짜 버튼이 아직 없다 → 화면을 새로 열고 다시
+        open_cinema_page(page)
+        if not (CUR["site"] == th["site_no"] and CUR["date"] == d):
+            refresh(page, th, d)
 
 
 def quick_html(page, why):
@@ -2244,6 +2258,24 @@ def main(chosen=None, jobs=None):
             last_click[0] = time.time()          # 클릭 시점 기준 (응답 기다리는 시간은 간격에 포함)
             return refresh(page, th, d)
 
+        def paced_api(page, th, d):
+            """날짜 버튼이 아직 없는(안 열린) 날짜의 상영표를 화면을 거치지 않고 직접 물어봅니다 (12/18 깅이).
+            날짜 버튼 누르기와 같은 간격(POLL_SEC)을 지켜요. 주소는 설정 화면(cgv_gui)이 상영표를 받을 때 쓰는 것과 같아요."""
+            gap = max(POLL_SEC, SLOW_POLL_SEC) if time.time() < slow_until[0] else POLL_SEC
+            wait = gap - (time.time() - last_click[0])
+            if wait > 0:
+                page.wait_for_timeout(int(wait * 1000))
+            last_click[0] = time.time()
+            r = page.evaluate(API_STATUS_JS, "/api/v1/booking/searchMovScnInfo?coCd=A420"
+                                             f"&siteNo={th['site_no']}&scnYmd={d}&rtctlScopCd=08")
+            if r["status"] == 403 and is_block_text(r["text"]):
+                raise Blocked("HTTP 403 이용 제한 화면")
+            try:
+                return json.loads(r["text"]).get("data") or []
+            except ValueError:
+                body = re.sub(r"\s+", " ", r["text"])[:160]
+                raise RuntimeError(f"상영표 대신 다른 응답이 왔어요 (HTTP {r['status']}): {body!r}") from None
+
         def back_to_watch():
             nonlocal page_opened_at
             if not open_cinema_page(page):
@@ -2278,6 +2310,8 @@ def main(chosen=None, jobs=None):
             try:
                 if time.time() - page_opened_at > RELOAD_PAGE_EVERY_MIN * 60:
                     back_to_watch()
+                if st.pop("want_reload", False):
+                    back_to_watch()             # 직접 물어봐서 찾은 새 날짜의 버튼을 화면에 띄운다
 
                 # 신호용 날짜(16~18일) 확인: 어벤져스가 뜨면 곧 19·20일도 열려요
                 # 감시 날짜 상영표가 이미 다 열렸으면 그 날짜를 직접 보면 되니 신호용 날짜는 안 봐요
@@ -2311,8 +2345,12 @@ def main(chosen=None, jobs=None):
                 closed = []
                 fresh_t = None        # 이번 바퀴에 새로 찾은 자리가 있으면 그 시각
                 visits = st.setdefault("visits", {})    # 날짜 → 본 횟수 (FULL_RECHECK_EVERY)
+                need_reload = []      # 직접 물어봐서 방금 열린 걸 안 날짜 (화면엔 날짜 버튼이 아직 없음)
+                btn = st.setdefault("btn", set())       # 화면에 날짜 버튼이 있는 걸 본 날짜
                 for _th, d, dummy in rotation_for(cycle, opened):
                     if dummy:
+                        if not btn and st.get("api_fail", 0) < 3 and cycle > 1:
+                            continue               # 감시 날짜가 아직 다 안 열려 직접 묻는 중 → 눌러 둘 필요 없음
                         # 날짜를 하나만 골랐을 때: 다음 날을 한 번 눌러 둬야 다시 눌렀을 때 새로고침돼요
                         if pending_signal and cycle % SIGNAL_EVERY == 0:
                             continue               # 방금 신호용 날짜를 눌렀으니 생략
@@ -2328,18 +2366,44 @@ def main(chosen=None, jobs=None):
                         continue
                     first_look = d not in st["looked"]      # 켜자마자 이미 열려 있던 건 알리지 않음
                     st["looked"].add(d)
-                    if d not in opened and not page.evaluate(DATE_READY_JS, d[6:]):
-                        # 12/14: 아직 안 열린 날짜는 간격(POLL_SEC)을 기다리지 않고 바로 다음 날짜로.
-                        # 열렸는지는 아래에서 CLOSED_CHECK_SEC마다 날짜 목록으로 따로 확인한다.
+                    # 12/18 깅이: 안 열린 날짜도 차례마다 직접 물어본다 (날짜 버튼 누르기와 같은 간격, 화면 새로 열기 없음).
+                    # 예전엔 5초마다 날짜 목록 확인 → 화면 새로 열기라 열린 뒤 3~9초(하나도 안 열렸으면 30초) 늦었다.
+                    if d not in btn and page.evaluate(DATE_READY_JS, d[6:]):
+                        btn.add(d)
+                    if d in btn:
+                        try:
+                            data, _ = paced_refresh(page, th, d)
+                        except DateNotOpen:
+                            btn.discard(d)
+                            last_summary[d] = f"{d[6:]}일 아직 안 열림"
+                            continue
+                    elif st.get("api_fail", 0) >= 3:
+                        # 직접 묻기가 연달아 안 되면 이번 실행에선 예전 방식(5초마다 날짜 목록 → 화면 새로 열기)으로
                         closed.append(d)
                         last_summary[d] = f"{d[6:]}일 아직 안 열림"
                         continue
-                    try:
-                        data, _ = paced_refresh(page, th, d)
-                    except DateNotOpen:
-                        closed.append(d)
-                        last_summary[d] = f"{d[6:]}일 아직 안 열림"
-                        continue
+                    else:
+                        try:
+                            data = paced_api(page, th, d)
+                            st["api_fail"] = 0
+                        except Blocked:
+                            raise
+                        except Exception as e:
+                            if browser_gone(e):
+                                raise
+                            st["api_fail"] = st.get("api_fail", 0) + 1
+                            print(f"\n[{now()}] (직접 묻기) {d[6:]}일 상영표를 못 받았어요 {st['api_fail']}/3: {str(e)[:120]}"
+                                  + (" → 이번 실행에선 예전 방식으로 확인해요" if st["api_fail"] >= 3 else ""))
+                            closed.append(d)
+                            last_summary[d] = f"{d[6:]}일 아직 안 열림"
+                            continue
+                        if not any(MOVIE_KEYWORD in (x.get("movNm") or x.get("prodNm") or "")
+                                   and hall_match(SCREEN_KEYWORD, x.get("scnsNm")) for x in data):
+                            last_summary[d] = f"{d[6:]}일 아직 안 열림"
+                            continue
+                        need_reload.append(d)
+                        if d not in opened:
+                            print(f"\n[{now()}] ⚡ {d[6:]}일이 열린 걸 직접 물어봐서 알았어요 → 화면을 새로 열지 않고 바로 자리를 봐요")
                     if errors >= 15:       # 막혔다가 풀린 때를 남긴다 (얼마나 막혔는지 확인용)
                         print(f"\n[{now()}] ✅ 오류 {errors}번 뒤에 다시 정상으로 조회돼요.")
                     errors = 0
@@ -2408,6 +2472,12 @@ def main(chosen=None, jobs=None):
                         # 새로 찾은 자리가 있으면 남은 날짜를 다 돌기 전에 바로 예매한다.
                         # (2026-12-09: 예전엔 날짜를 끝까지 다 본 뒤 예매해서, 날짜 6개면 발견 뒤 최대 3.75초를 그냥 보냈다)
                         break
+
+                tried_at = st.setdefault("open_reload", {})
+                if [d for d in need_reload if time.time() - tried_at.get(d, 0) > RELOAD_WHEN_CLOSED_SEC]:
+                    for d in need_reload:
+                        tried_at[d] = time.time()
+                    st["want_reload"] = True
 
                 print(f"\r[{now()}] #{cycle} " + " | ".join(last_summary.get(d, "") for d in DATES + ["sig"]) + "   ",
                       end="", flush=True)
