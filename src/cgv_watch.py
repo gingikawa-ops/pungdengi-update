@@ -917,6 +917,27 @@ def ensure_view(page, th, d):
     refresh(page, th, d)
 
 
+def quick_html(page, why):
+    """예매 중 이상한 화면을 빨리(사진 없이 HTML만) 화면기록 폴더에 남깁니다. 실행기가 실행기록으로 올려요.
+    같은 이유는 1분에 한 번. 실패해도 그냥 넘어가요."""
+    import os
+    t = time.time()
+    if t - QUICK_HTML_AT.get(why, 0) < 60:
+        return
+    QUICK_HTML_AT[why] = t
+    try:
+        os.makedirs("화면기록", exist_ok=True)
+        path = os.path.join("화면기록", f"CGV_{datetime.datetime.now():%Y%m%d_%H%M%S}_{why}.html")
+        head = f"<!-- 이유: {why} | 주소: {page.url} | {datetime.datetime.now():%Y-%m-%d %H:%M:%S} -->\n"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(head + page.content()[:300_000])
+    except Exception:
+        pass
+
+
+QUICK_HTML_AT = {}
+
+
 def dump_debug(page, tag):
     """실패한 화면을 파일로 저장합니다 (원인 분석용)."""
     stamp = datetime.datetime.now().strftime("%H%M%S")
@@ -1028,6 +1049,24 @@ CLOSE_TAKEN_POPUP_JS = """
   const any = [...document.querySelectorAll('button')].filter(x => x.textContent.trim() === '확인' && vis(x)).pop();
   if (any) { any.click(); return true; }
   return false;
+}
+"""
+
+CLOSE_PEOPLE_POPUP_JS = """
+() => {
+  // 인원 없이 좌석을 눌렀을 때 뜨는 '인원을 선택' 같은 안내창만 닫습니다 (다른 [확인]은 안 누름). 닫았으면 그 글자.
+  const vis = e => !!(e.offsetParent || e.getClientRects().length);
+  const msg = [...document.querySelectorAll('body *')]
+    .find(e => e.children.length === 0 && vis(e) && /인원/.test(e.textContent) && /선택|입력|먼저/.test(e.textContent)
+               && !e.closest('[class*="leftContent"]'));
+  let box = msg;
+  for (let i = 0; i < 6 && box; i++) {
+    const b = [...box.querySelectorAll('button')].find(x => /^(확인|닫기)$/.test(x.textContent.trim()) && vis(x)
+                                                       && !x.closest('.modal-title'));
+    if (b) { b.click(); return msg.textContent.trim().slice(0, 40); }
+    box = box.parentElement;
+  }
+  return '';
 }
 """
 
@@ -1481,6 +1520,31 @@ def _book(page, th, show, seats, reason="취소표", all_seats=None, prime_only=
             break
         if attempt == 3:
             break
+        if attempt == 0 and info and info["count"] > 0:
+            # 2026-12-18 09:55: 인원 요청이 다 끝났는데도 0명으로 열려, 다시 여느라 2초를 잃고 H28·H29를 놓쳤다.
+            # 다시 열기 전에 원인 확인용 HTML만 빨리 남기고(화면 사진은 느려서 안 찍음),
+            # 고른 좌석을 한 번 눌러 본다. 선택 표시가 뜨면 인원 숫자만 늦게 뜬 것이라 그대로 진행한다.
+            t_try = time.time()
+            quick_html(page, "인원0명")
+            tgt = next((s for s in seats if s["loc"] in set(info["enabled"])), None)
+            got = False
+            if tgt:
+                before = len(page.evaluate(ACTIVE_SEATS_JS))
+                r = page.evaluate(CLICK_SEAT_JS, tgt["loc"])
+                if r.get("ok"):
+                    got = len(wait_active_more(page, before, 300)) > before
+                if not got:
+                    closed = page.evaluate(CLOSE_PEOPLE_POPUP_JS)
+                    if closed:
+                        print(f"[{now()}] 인원 안내창 닫음: {closed}")
+            people_now = page.evaluate(SEAT_MAP_INFO_JS)["people"]
+            print(f"\n[{now()}] 좌석창 인원 {info['people']}명 → 좌석 {seat_name(tgt) if tgt else '(고른 자리 이미 없음)'} "
+                  f"한 번 눌러 봄: {'선택됨 → 그대로 진행' if got else '안 됨 → 다시 열기'} "
+                  f"({time.time() - t_try:.2f}초, 지금 인원 {people_now}명)")
+            if got:
+                bmark("인원0명인데 좌석 눌림")
+                info["people"] = len(seats)
+                break
         reopen += 1
         st = page.evaluate(COUNT_STATE_JS, count_args)
         print(f"\n[{now()}] 좌석창 인원 {info and info['people']}명 → 바로 다시 열기 ({reopen}번째, "
