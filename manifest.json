@@ -1,13 +1,13 @@
 {
- "version": "2026-12-20 01:14 bcdf50e",
- "commit": "ac30405674f4eeebe2c16811a94fe9c7c83f080e",
+ "version": "2026-12-20 01:21 9ab280b",
+ "commit": "b97c0d952a3616b0ca8fb09a4b83bc8145eea9b8",
  "files": {
   "icon.ico": "12d74aba7d35b1da9318d36c3f6b5731a32bcaf9c81c6d3f1161a5fd0b1d086f",
   "src/app_main.py": "fe4cf318180eb05e015c8e1e301492524b726fa5ac427d4738ab1da5876440f8",
   "src/cgv_gui.py": "ca08c0d7201f9ac52ab83a3e09f0491dec2eac5f7e60aca3443e05ccfcc284b1",
   "src/cgv_seats.json": "6efddbfaaeaf5e2a9626357f1fdb644fca8347cddb356efad77e72c6fa19fb44",
   "src/cgv_theaters.json": "0cab62597bf6b6855d0cc38189b7b6dffbc5c40422ba8f08de5648c24e75af16",
-  "src/cgv_watch.py": "0f65fca8d87bb018277cf19c69e60924cce237801348dd234b4794c0b5736a25",
+  "src/cgv_watch.py": "6d432f7756967e01b5be7bee08dc9cabde8b143120a5dff5553e65bec292ef00",
   "src/chrome_rec_core.py": "8380073153db4acaa11c2752c6f2ddad9340f6f6000a798102c899a3ddadab9a",
   "src/job_detail.py": "003c109fc818b497f1b36df8f6ae947494114c1f1e0ca4509a462f976c11aee5",
   "src/mega_core.py": "425b35afddedeecacbb64effc310ebd42b868f7b9aa16c78a95d44b57ab9b14e",
