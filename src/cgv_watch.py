@@ -2498,12 +2498,28 @@ def main(chosen=None, jobs=None):
                         free_now = {seat_name(s) for s in ok}
                         free_before = free_seen.get(key)
                         free_seen[key] = free_now
+                        # 12/20: 사라진 때를 적어 두고, 다시 풀리면 얼마 만인지 같이 남긴다 (CGV 임시 잡기 5분 뒤 풀림을 재려고. 요청 없음)
+                        gone_at = st.setdefault("gone", {})
+                        back = ""
+                        if free_before is not None:
+                            t_now = time.time()
+                            for nm in free_before - free_now:
+                                gone_at[(key, nm)] = t_now
+                            ago = [t_now - gone_at.pop((key, nm)) for nm in free_now - free_before if (key, nm) in gone_at]
+                            ago = [a for a in ago if a < 1800]
+                            if ago:
+                                back = f", 사라진 지 {int(min(ago)) // 60}분 {int(min(ago)) % 60}초 만에 다시 풀림"
+                            if len(gone_at) > 2000:
+                                for k in [k for k, v in gone_at.items() if t_now - v > 1800]:
+                                    del gone_at[k]
                         if not pick:
                             if free_before is not None and free_now - free_before:
                                 print(f"[{now()}] 🔓 풀린 좌석: {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} "
                                       f"{', '.join(sorted(free_now - free_before, key=seat_sort))} "
-                                      f"(조건 밖, 남은 {fr}석)")
+                                      f"(조건 밖, 남은 {fr}석{back})")
                             continue
+                        if back:
+                            print(f"[{now()}] (확인용) 이 자리{back[1:]}")
                         sig = (key, tuple(s["loc"] for s in pick))
                         if DATE_BEFORE_SEAT:
                             prio = (tier, d, seat_score(pick), hhmm)
