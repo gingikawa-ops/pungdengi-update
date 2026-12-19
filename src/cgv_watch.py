@@ -1684,6 +1684,53 @@ CUST_JS = """
 """
 
 
+API_LIST_JS = r"""
+async () => {
+  // 이미 받아 둔 CGV 화면 프로그램(js) 안에 적힌 /api/ 주소를 모은다 (API 요청은 안 보냄, js는 브라우저 저장본)
+  const urls = [...new Set(performance.getEntriesByType('resource').map(e => e.name)
+      .concat([...document.scripts].map(s => s.src)).filter(u => u && /\.js(\?|$)/.test(u)))];
+  const out = {};
+  const seen = performance.getEntriesByType('resource').map(e => e.name).filter(u => u.includes('/api/'))
+      .map(u => u.replace(/^https?:\/\/[^/]+/, '').replace(/=[^&]*/g, '='));
+  for (const u of urls) {
+    let t = '';
+    try { t = await (await fetch(u, {cache: 'force-cache'})).text(); } catch (e) { continue; }
+    // '/api/…' 이 든 글과, '…/searchXxx'·'…/selectXxx' 처럼 앞에 /api/v1 을 따로 붙이는 글 둘 다
+    for (const re of [/["'`]([^"'`\s]{0,40}\/api\/[A-Za-z0-9_\/\-]+)["'`]/g,
+                      /["'`](\/?[A-Za-z0-9_\-\/${}.]*\/(?:search|select|get|find|list|inq)[A-Za-z0-9_]*)["'`]/g]) {
+      let m;
+      while ((m = re.exec(t))) {
+        const k = m[1];
+        if (out[k] || k.length > 120) continue;
+        out[k] = t.slice(Math.max(0, m.index - 120), m.index + k.length + 200).replace(/\s+/g, ' ');
+      }
+    }
+  }
+  return {scripts: urls.length, seen: [...new Set(seen)], found: out};
+}
+"""
+
+
+def dump_api_list(page):
+    """12/19 깅이 "여러 날짜를 한 번에 받는 주소를 찾아": 켤 때 한 번, CGV 화면 프로그램에 적힌 /api/ 주소 목록을
+    화면기록/CGV_<시각>_API목록.txt 로 남긴다 (실행기가 올림). 실패해도 감시는 그대로."""
+    import os
+    try:
+        r = page.evaluate(API_LIST_JS)
+        os.makedirs("화면기록", exist_ok=True)
+        path = os.path.join("화면기록", f"CGV_{datetime.datetime.now():%Y%m%d_%H%M%S}_API목록.txt")
+        lines = [f"js 파일 {r['scripts']}개, 주소 {len(r['found'])}개", "", "[화면이 실제로 부른 주소 (값은 지움)]"]
+        lines += sorted(r["seen"])
+        lines += ["", "[js에 적힌 주소]"] + sorted(r["found"])
+        lines += ["", "[주소 앞뒤 글 (매개변수 이름 확인용)]"]
+        lines += [f"{k}\n    {v}" for k, v in sorted(r["found"].items())]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(hide_private("\n".join(lines))[:400_000])
+        print(f"[{now()}] (확인용) CGV 주소 목록 {len(r['found'])}개를 남겼어요 → {path}")
+    except Exception as e:
+        print(f"[{now()}] (확인용) CGV 주소 목록 못 뽑음: {str(e)[:100]}")
+
+
 def watch_cust(page):
     """사이트가 보내는 요청 주소의 custNo(회원 번호)를 한 번 읽어 둡니다 (바로 잡기 요청에 필요)."""
     def grab(r):
@@ -2215,6 +2262,7 @@ def main(chosen=None, jobs=None):
         apply_settings(chosen)
         ensure_login(page)            # 극장별 예매 화면 + 첫 날짜까지 열어 둠
         resolve_site_nos(page)        # 극장 번호가 비어 있는 극장(의정부) 번호 확인
+        dump_api_list(page)
         if TELEGRAM_TEST_ON_START:
             mode = " [테스트 모드]" if TEST_MODE else ""
             names = " / ".join(f"{s['movie_keyword']} {s['screen_keyword']}".strip() for s in jobs)
