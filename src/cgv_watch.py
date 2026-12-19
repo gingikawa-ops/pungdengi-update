@@ -224,7 +224,7 @@ async ({site, d, scns, seq}) => {
   return j.data.items[0].seats.map(x => ({
     sb: x.sbordNo, area: x.seatAreaNo, zone: x.szoneNo, no_s: String(x.seatNo),
     row: x.seatRowNm, no: +x.seatNo, loc: x.seatLocNo,
-    kind: x.stkndCd, stus: x.seatStusCd, sale: x.seatSaleYn,
+    kind: x.stkndCd, stus: x.seatStusCd, sale: x.seatSaleYn, stnm: x.seatStusNm,
     lp: x.leftPwayYn, rp: x.rghtPwayYn,
     wheel: x.seatSalfrmCd === '04' || /장애|휠체어/.test(String(x.stkndNm) + String(x.seatSalfrmNm || ''))
   }));
@@ -2543,16 +2543,28 @@ def main(chosen=None, jobs=None):
                         # 12/20: 사라진 때를 적어 두고, 다시 풀리면 얼마 만인지 같이 남긴다 (CGV 임시 잡기 5분 뒤 풀림을 재려고. 요청 없음)
                         gone_at = st.setdefault("gone", {})
                         back = ""
+                        # 12/20: 좌석 상태 종류(00 판매 가능 말고 01·02·03·04가 무엇인지)를 알아 두려고 처음 보는 종류를 남긴다
+                        kinds_seen = st.setdefault("stus_seen", set())
+                        kinds = {}
+                        for sx in seats:
+                            kk = (sx.get("stus"), sx.get("stnm"), sx.get("sale"))
+                            kinds[kk] = kinds.get(kk, 0) + 1
+                        if set(kinds) - kinds_seen:
+                            kinds_seen |= set(kinds)
+                            print(f"[{now()}] (확인용) 좌석 상태 종류 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}: "
+                                  + ", ".join(f"{a} {b}/{c} ×{n}" for (a, b, c), n in sorted(kinds.items(), key=str)))
                         if free_before is not None:
                             t_now = time.time()
+                            stus_of = {seat_name(sx): f"{sx.get('stus')} {sx.get('stnm')}" for sx in seats}
                             for nm in free_before - free_now:
-                                gone_at[(key, nm)] = t_now
-                            ago = [t_now - gone_at.pop((key, nm)) for nm in free_now - free_before if (key, nm) in gone_at]
-                            ago = [a for a in ago if a < 1800]
-                            if ago:
-                                back = f", 사라진 지 {int(min(ago)) // 60}분 {int(min(ago)) % 60}초 만에 다시 풀림"
+                                gone_at[(key, nm)] = (t_now, stus_of.get(nm, "?"))
+                            hit = [gone_at.pop((key, nm)) for nm in free_now - free_before if (key, nm) in gone_at]
+                            hit = [(t_now - t0, sn) for t0, sn in hit if t_now - t0 < 1800]
+                            if hit:
+                                a, sn = min(hit)
+                                back = f", 사라진 지 {int(a) // 60}분 {int(a) % 60}초 만에 다시 풀림(그동안 상태 {sn})"
                             if len(gone_at) > 2000:
-                                for k in [k for k, v in gone_at.items() if t_now - v > 1800]:
+                                for k in [k for k, v in gone_at.items() if t_now - v[0] > 1800]:
                                     del gone_at[k]
                         if not pick:
                             if free_before is not None and free_now - free_before:
