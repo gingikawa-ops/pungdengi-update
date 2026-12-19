@@ -116,6 +116,45 @@ def _rotation():
 ROTATION = _rotation()
 
 
+HOLD_BACK_FROM, HOLD_BACK_TO = 295, 380   # 결제 중(04 진행) 자리가 다시 풀리는 때: 잡힌 지 이 초 사이 (12/20 실제 5분14초~6분10초)
+
+
+def focus_order(rot, hot, t=None):
+    """12/20 깅이 '번갈아 집중 보기': 원하는 자리가 결제 중이라 곧 풀릴 수 있는 날짜(hot: 날짜 → (시작, 끝))는
+    풀릴 시각 동안 다른 날짜 사이사이에 끼워 본다 (그 날짜는 2초마다, 나머지는 한 바퀴가 그만큼 길어짐).
+    요청 간격(POLL_SEC)은 그대로. 해당 없으면 받은 순서 그대로."""
+    t = time.time() if t is None else t
+    real = [x for x in rot if not x[2]]
+    now_hot = [x for x in real if x[1] in hot and hot[x[1]][0] <= t <= hot[x[1]][1]]
+    rest = [x for x in real if x not in now_hot]
+    if not now_hot or not rest or len(real) != len(rot):
+        return rot
+    out = []
+    for i, x in enumerate(rest):
+        out += [now_hot[i % len(now_hot)], x]
+    for h in now_hot[len(rest):]:           # 집중할 날짜가 더 많으면 빠진 것도 한 번씩
+        out.append(h)
+    return out
+
+
+def hold_window(seats, prog_t, n, t_now):
+    """결제 중(04 진행)인 자리가 풀리면 조건 맞는 n연석이 되는지 보고, 되면 (시작, 끝, 좌석 이름들)을 돌려준다. 아니면 None.
+    prog_t: 좌석 loc → (처음 본 시각, 잡히는 순간을 봤는지)."""
+    if not any(s.get("stus") == "04" for s in seats):
+        return None
+    hyp = [dict(s, stus="00", sale="Y") if s.get("stus") == "04" else s for s in seats]
+    pick, _ = pick_seats(hyp, n)
+    held = [s for s in (pick or []) if prog_t.get(s["loc"])]
+    if not held:
+        return None
+    t0s = [prog_t[s["loc"]] for s in held]
+    start = min(t if seen else t_now - HOLD_BACK_FROM for t, seen in t0s) + HOLD_BACK_FROM
+    end = max(t for t, _ in t0s) + HOLD_BACK_TO
+    if end < t_now:
+        return None
+    return start, end, [seat_name(s) for s in held]
+
+
 def rotation_for(cycle, opened):
     """이번 바퀴에 볼 (극장, 날짜, 새로고침용) 목록. 감시 날짜가 다 열렸고 날짜가 많으면
     앞쪽 PRIO_DATES_N개는 매번, 나머지는 반씩 번갈아 본다 (한 바퀴가 짧아져 앞쪽 날짜를 더 자주 본다)."""
@@ -2437,7 +2476,14 @@ def main(chosen=None, jobs=None):
                 visits = st.setdefault("visits", {})    # 날짜 → 본 횟수 (FULL_RECHECK_EVERY)
                 need_reload = []      # 직접 물어봐서 방금 열린 걸 안 날짜 (화면엔 날짜 버튼이 아직 없음)
                 btn = st.setdefault("btn", set())       # 화면에 날짜 버튼이 있는 걸 본 날짜
-                for _th, d, dummy in rotation_for(cycle, opened):
+                hot = st.setdefault("hot", {})          # (날짜, 회차) → (시작, 끝, 좌석): 결제 중인 원하는 자리가 풀릴 수 있는 때
+                hot = {k: v for k, v in hot.items() if v[1] >= time.time()}
+                st["hot"] = hot
+                hot_dates = {}
+                for (hd, _), (a, b, _n) in hot.items():
+                    pa, pb = hot_dates.get(hd, (a, b))
+                    hot_dates[hd] = (min(pa, a), max(pb, b))
+                for _th, d, dummy in focus_order(rotation_for(cycle, opened), hot_dates):
                     if dummy:
                         if not btn and st.get("api_fail", 0) < 3 and cycle > 1:
                             continue               # 감시 날짜가 아직 다 안 열려 직접 묻는 중 → 눌러 둘 필요 없음
@@ -2536,6 +2582,28 @@ def main(chosen=None, jobs=None):
                         if not CENTER_INFO:
                             update_center_info(seats)
                         pick, ok = pick_seats(seats, SEATS_N)
+                        # 12/20: 결제 중(04 진행)인 자리를 적어 두고, 풀리면 조건 맞는 자리가 되면 그 시각에 이 날짜를 더 자주 본다
+                        try:
+                            t_seat = time.time()
+                            prog = st.setdefault("prog", {}).setdefault(key, {})
+                            first_map = key not in free_seen
+                            now04 = {sx["loc"] for sx in seats if sx.get("stus") == "04"}
+                            for loc in list(prog):
+                                if loc not in now04:
+                                    del prog[loc]
+                            for loc in now04:
+                                prog.setdefault(loc, (t_seat, not first_map))
+                            win = None if pick else hold_window(seats, prog, SEATS_N, t_seat)
+                            if win:
+                                if key not in hot or hot[key][2] != win[2]:
+                                    f_t = lambda v: datetime.datetime.fromtimestamp(v).strftime("%H:%M:%S")   # noqa: E731
+                                    print(f"\n[{now()}] ⏳ 원하는 자리 {', '.join(win[2])}이(가) 결제 중이에요 ({int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}) "
+                                          f"→ 풀릴 수 있는 {f_t(max(win[0], t_seat))}~{f_t(win[1])}에 {int(d[6:])}일을 2초마다 봐요")
+                                hot[key] = win
+                            else:
+                                hot.pop(key, None)
+                        except Exception as e:
+                            log_detail(f"  결제 중 자리 확인 실패: {str(e)[:120]}")
                         # 기록용: 지난번 좌석표와 견줘 새로 풀린 좌석 (요청 없음, 이미 받은 좌석표만 씀)
                         free_now = {seat_name(s) for s in ok}
                         free_before = free_seen.get(key)
