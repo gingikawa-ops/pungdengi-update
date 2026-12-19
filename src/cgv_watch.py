@@ -1711,6 +1711,47 @@ async () => {
 """
 
 
+JS_FILES_JS = r"""
+async (skip) => {
+  // 상영표(scnYmd)를 다루는 CGV 화면 프로그램 파일을 브라우저 저장본에서 읽어 온다 (API 요청 아님)
+  const urls = [...new Set(performance.getEntriesByType('resource').map(e => e.name)
+      .concat([...document.scripts].map(s => s.src)).filter(u => u && /\.js(\?|$)/.test(u)))];
+  const out = [];
+  for (const u of urls) {
+    const base = u.split('?')[0].split('/').pop();
+    if (skip.includes(base)) continue;
+    let t = '';
+    try { t = await (await fetch(u, {cache: 'force-cache'})).text(); } catch (e) { continue; }
+    if (t.includes('scnYmd') || t.includes('/cnm/atkt/')) out.push({base, url: u, text: t.slice(0, 1400000)});
+  }
+  return out;
+}
+"""
+
+
+def dump_js_files(page):
+    """12/20 깅이 "감시 간격 안 줄이고 날짜를 더 빨리 조회할 방법 연구": 상영표를 다루는 CGV 화면 프로그램 파일을
+    화면기록에 한 번씩만 남긴다 (실행기가 올림 → 코드를 읽어 여러 날짜를 한 번에 받는 길이 있는지 확인). 실패해도 감시는 그대로."""
+    import os
+    try:
+        mark = "js_받음.txt"
+        done = open(mark, encoding="utf-8").read().split() if os.path.exists(mark) else []
+        files = page.evaluate(JS_FILES_JS, done)
+        os.makedirs("화면기록", exist_ok=True)
+        ts = f"{datetime.datetime.now():%Y%m%d_%H%M%S}"
+        for i, f in enumerate(files[:20]):
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", f["base"])[:60]
+            with open(os.path.join("화면기록", f"CGV_{ts}_js{i:02d}_{safe}.txt"), "w", encoding="utf-8") as w:
+                w.write(f"// {f['url']}\n" + f["text"])
+            done.append(f["base"])
+        with open(mark, "w", encoding="utf-8") as w:
+            w.write("\n".join(done))
+        if files:
+            print(f"[{now()}] (확인용) CGV 화면 프로그램 파일 {len(files[:20])}개를 남겼어요 → 화면기록")
+    except Exception as e:
+        print(f"[{now()}] (확인용) CGV 화면 프로그램 파일 못 남김: {str(e)[:100]}")
+
+
 def dump_api_list(page):
     """12/19 깅이 "여러 날짜를 한 번에 받는 주소를 찾아": 켤 때 한 번, CGV 화면 프로그램에 적힌 /api/ 주소 목록을
     화면기록/CGV_<시각>_API목록.txt 로 남긴다 (실행기가 올림). 실패해도 감시는 그대로."""
@@ -2263,6 +2304,7 @@ def main(chosen=None, jobs=None):
         ensure_login(page)            # 극장별 예매 화면 + 첫 날짜까지 열어 둠
         resolve_site_nos(page)        # 극장 번호가 비어 있는 극장(의정부) 번호 확인
         dump_api_list(page)
+        dump_js_files(page)
         if TELEGRAM_TEST_ON_START:
             mode = " [테스트 모드]" if TEST_MODE else ""
             names = " / ".join(f"{s['movie_keyword']} {s['screen_keyword']}".strip() for s in jobs)
