@@ -2389,6 +2389,34 @@ def main(chosen=None, jobs=None):
 
         last_click = [time.time()]             # 시작 화면이 방금 날짜를 하나 띄웠어요
         resting = [False]                      # 쉬는 시간(REST_HOURS) 안인지
+        # (확인용, 12/21) CGV로 실제 나간 요청 수를 주소별로 세어 처음 10분 뒤, 그 뒤 1시간마다 적는다.
+        # 요청을 더 보내지 않고 세기만 한다. 날짜 한 번 누를 때 화면이 몇 개를 보내는지 알아서 줄일 곳을 찾으려는 것.
+        req_n, req_from, req_next = {}, [time.time()], [time.time() + 600]
+
+        def count_req(r):
+            try:
+                u = r.url
+                if "cgv.co.kr" not in u:
+                    return
+                k = u.split("?")[0].rstrip("/").rsplit("/", 1)[-1][:40] if "/api/" in u else "(화면 파일)"
+                req_n[k] = req_n.get(k, 0) + 1
+            except Exception:
+                pass
+
+        def report_req():
+            if time.time() < req_next[0]:
+                return
+            mins = max(1, round((time.time() - req_from[0]) / 60))
+            top = sorted(req_n.items(), key=lambda kv: -kv[1])
+            print(f"\n[{now()}] (확인용) 지난 {mins}분 동안 CGV로 나간 요청 {sum(req_n.values())}번: "
+                  + ", ".join(f"{k} {v}" for k, v in top[:8]) + (f", 그 밖 {sum(v for _, v in top[8:])}" if len(top) > 8 else ""))
+            req_n.clear()
+            req_from[0], req_next[0] = time.time(), time.time() + 3600
+
+        try:
+            page.context.on("request", count_req)
+        except Exception:
+            pass
         err_times, slow_until = [], [0.0]      # 오류가 잦으면 잠시 천천히 (아래 except)
 
         def paced_refresh(page, th, d):
@@ -2453,6 +2481,7 @@ def main(chosen=None, jobs=None):
             try:
                 if time.time() - page_opened_at > RELOAD_PAGE_EVERY_MIN * 60:
                     back_to_watch()
+                report_req()
                 if in_rest():
                     # 쉬는 시간: 상영표·좌석을 묻지 않는다. 위의 20분마다 화면 새로 열기만 남겨 로그인이 풀리는 걸 막는다.
                     if not resting[0]:
