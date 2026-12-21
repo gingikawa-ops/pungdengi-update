@@ -177,27 +177,58 @@ def near_order(rot, near):
     return out
 
 
-MV_FETCH_GAP = 5     # mvSeatCnt가 늘어서 좌석표를 다시 받는 건 이 초에 한 번까지만 (요청이 확 늘지 않게)
+HELD_FETCH_GAP = 5     # '숨은 잡기'를 알아채 좌석표를 다시 받는 건 이 초에 한 번까지만 (요청이 확 늘지 않게)
+HELD_FORMS = ("frtmp-fr-mv", "frtmp-fr", "mv")   # 결제 중 좌석 수를 구하는 식 후보 (앞의 것부터 믿어 본다)
 
 
-def mv_trusted(st):
-    """상영표의 mvSeatCnt가 좌석표의 '04 진행' 좌석 수와 같다는 게 이번 실행에서 확인됐는지.
+def held_guess(x):
+    """상영표 한 줄에서 '지금 누가 잡아 결제 중인 좌석 수' 후보들을 구한다 (요청 없음).
+    12/18 예매요청기록: 아무도 안 잡았을 때 fr 46·mv 4·frtmp 50, 우리가 2석 잡은 직후 fr 44·mv 4·frtmp 50
+    → frtmpSeatCnt - frSeatCnt - mvSeatCnt 가 0 → 2. CGV 화면은 frtmpSeatCnt·mvSeatCnt를 쓰지 않아 뜻은 추정이다."""
+    def num(k):
+        v = x.get(k)
+        return int(v) if str(v if v is not None else "").lstrip("-").isdigit() else None
+    fr, mv, ft = num("frSeatCnt"), num("mvSeatCnt"), num("frtmpSeatCnt")
+    out = {}
+    if ft is not None and fr is not None:
+        out["frtmp-fr"] = ft - fr
+        if mv is not None:
+            out["frtmp-fr-mv"] = ft - fr - mv
+    if mv is not None:
+        out["mv"] = mv
+    return out
+
+
+def held_form(st):
+    """좌석표의 '04 진행' 좌석 수와 같다는 게 이번 실행에서 확인된 식. 없으면 None.
     좌석표를 받을 때마다 견줘서 5번 넘게, 0이 아닌 값으로 2번 넘게 같고, 같은 비율이 80% 이상이면 믿는다."""
-    same, total, nonzero = st.get("mv_stat", (0, 0, 0))
-    return total >= 5 and nonzero >= 2 and same >= total * 0.8
+    for f in HELD_FORMS:
+        same, total, nonzero = st.get("held_stat", {}).get(f, (0, 0, 0))
+        if total >= 5 and nonzero >= 2 and same >= total * 0.8:
+            return f
+    return None
 
 
-def mv_check(st, mv, n04, label):
-    """좌석표를 받은 김에 mvSeatCnt와 '04 진행' 좌석 수를 견줘 적어 둔다 (요청 없음)."""
-    same, total, nonzero = st.get("mv_stat", (0, 0, 0))
-    was = mv_trusted(st)
-    st["mv_stat"] = (same + (mv == n04), total + 1, nonzero + (mv == n04 and mv > 0))
-    if total < 10 or (mv != n04 and total < 200):
-        print(f"[{now()}] (확인용) {label} 상영표 mvSeatCnt {mv} / 좌석표 결제 중 {n04}석"
-              + ("" if mv == n04 else " (다름)"))
-    if not was and mv_trusted(st):
-        s2, t2, _ = st["mv_stat"]
-        print(f"[{now()}] (확인용) mvSeatCnt가 결제 중 좌석 수와 같아요 ({t2}번 중 {s2}번) "
+def held_check(st, guess, n04, label):
+    """좌석표를 받은 김에 후보 값들과 '04 진행' 좌석 수를 견줘 적어 둔다 (요청 없음)."""
+    if not guess:
+        if not st.get("held_none"):
+            st["held_none"] = True
+            print(f"[{now()}] (확인용) {label} 상영표에 frtmpSeatCnt·mvSeatCnt가 안 와서 결제 중 좌석 수를 셈할 수 없어요")
+        return
+    was = held_form(st)
+    stat = st.setdefault("held_stat", {})
+    for f, v in guess.items():
+        same, total, nonzero = stat.get(f, (0, 0, 0))
+        stat[f] = (same + (v == n04), total + 1, nonzero + (v == n04 and v > 0))
+    n = st["held_n"] = st.get("held_n", 0) + 1
+    if n <= 10 or (n <= 300 and any(v != n04 for v in guess.values())) or n04 > 0 and n <= 300:
+        print(f"[{now()}] (확인용) {label} 좌석표 결제 중 {n04}석 / 상영표로 셈한 값 "
+              + ", ".join(f"{f}={v}" for f, v in guess.items()))
+    f_now = held_form(st)
+    if f_now and f_now != was:
+        s2, t2, _ = stat[f_now]
+        print(f"[{now()}] (확인용) 상영표의 {f_now} 값이 결제 중 좌석 수와 같아요 ({t2}번 중 {s2}번) "
               f"→ 이제 남은 수가 그대로여도 누가 자리를 잡으면 좌석표를 다시 보고, 원하는 자리면 5분 뒤 풀림을 기다려요")
 
 
@@ -330,6 +361,8 @@ async ({site, d, scns, seq}) => {
     row: x.seatRowNm, no: +x.seatNo, loc: x.seatLocNo,
     kind: x.stkndCd, stus: x.seatStusCd, sale: x.seatSaleYn, stnm: x.seatStusNm,
     lp: x.leftPwayYn, rp: x.rghtPwayYn,
+    // 12/21: 결제 중(04) 자리에 임시 예매 번호 같은 게 딸려 오는지 알아 두려고 (확인용 기록에만 씀)
+    raw4: x.seatStusCd === '04' ? {atkt: x.movAtktNo, sal: x.salNo, resv: x.resvSchdNo, ord: x.ordNo, trmn: x.trmnNo} : undefined,
     wheel: x.seatSalfrmCd === '04' || /장애|휠체어/.test(String(x.stkndNm) + String(x.seatSalfrmNm || ''))
   }));
 }
@@ -2761,25 +2794,26 @@ def main(chosen=None, jobs=None):
                         key = (d, x["scnSseq"])
                         fr = int(x.get("frSeatCnt") or 0)
                         summary.append(f"{hhmm[:2]}:{hhmm[2:]}={fr}")
-                        # 12/21 깅이 "더 파고들어": 상영표 응답의 mvSeatCnt(CGV 화면은 안 쓰는 값)가 '결제 중(04) 좌석 수'로 보인다.
+                        # 12/21 깅이 "더 파고들어": 상영표 응답의 frtmpSeatCnt·mvSeatCnt(CGV 화면은 안 쓰는 값)로 '결제 중(04) 좌석 수'를 셈할 수 있어 보인다 (held_guess).
                         # 맞다면 남은 수가 그대로여도(풀리자마자 4초 안에 남이 잡은 경우) 누가 잡았다는 걸 상영표만으로 안다.
                         # → 좌석표를 한 번 받아 그 자리가 원하는 자리면 5분 뒤 풀림 집중 보기(⏳)를 건다. 같은지 확인되기 전엔 적기만 한다.
-                        mv = x.get("mvSeatCnt")
-                        mv = int(mv) if str(mv if mv is not None else "").isdigit() else None
-                        mv_seen = st.setdefault("mv", {})
-                        mv_prev = mv_seen.get(key)
-                        if mv is not None:
-                            mv_seen[key] = mv
-                            if mv_prev is not None and mv > mv_prev and key in known and fr == known[key]:
-                                trust = mv_trusted(st)
-                                go = trust and time.time() - st.get("mv_fetch_t", 0) >= MV_FETCH_GAP
-                                st["mv_hidden"] = st.get("mv_hidden", 0) + 1
-                                if st["mv_hidden"] <= 50 or go:
-                                    print(f"[{now()}] (확인용) {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} 남은 수는 {fr}석 그대로인데 "
-                                          f"mvSeatCnt {mv_prev}→{mv}" + (" → 좌석표를 다시 봐요" if go else ""))
-                                if go:
-                                    st["mv_fetch_t"] = time.time()
-                                    recheck.add(key)
+                        guess = held_guess(x)
+                        held_seen = st.setdefault("held", {})
+                        g_prev = held_seen.get(key) or {}
+                        held_seen[key] = guess
+                        f_ok = held_form(st)
+                        f_use = f_ok or next((f for f in HELD_FORMS if f in guess), None)
+                        if (f_use and f_use in g_prev and guess.get(f_use, 0) > g_prev[f_use]
+                                and key in known and fr == known[key]):
+                            go = bool(f_ok) and time.time() - st.get("held_fetch_t", 0) >= HELD_FETCH_GAP
+                            st["held_hidden"] = st.get("held_hidden", 0) + 1
+                            if st["held_hidden"] <= 100 or go:
+                                print(f"[{now()}] (확인용) {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} 남은 수는 {fr}석 그대로인데 "
+                                      f"결제 중으로 보이는 수({f_use}) {g_prev[f_use]}→{guess[f_use]}"
+                                      + (" → 좌석표를 다시 봐요" if go else ""))
+                            if go:
+                                st["held_fetch_t"] = time.time()
+                                recheck.add(key)
                         if (key in known and fr == known[key] and key not in recheck
                                 and visits[d] % FULL_RECHECK_EVERY != 0):
                             if key in seat_cache:
@@ -2799,11 +2833,21 @@ def main(chosen=None, jobs=None):
                             prog = st.setdefault("prog", {}).setdefault(key, {})
                             first_map = key not in free_seen
                             now04 = {sx["loc"] for sx in seats if sx.get("stus") == "04"}
-                            if mv is not None:
-                                mv_check(st, mv, len(now04), f"{int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}")
+                            held_check(st, guess, len(now04), f"{int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}")
                             for loc in list(prog):
                                 if loc not in now04:
                                     del prog[loc]
+                            for sx in seats:
+                                # 12/21: 결제 중 자리에 딸려 오는 값(임시 예매 번호 등)을 처음 40번만 적는다. 번호가 시간 순서라면
+                                # 처음 본 게 늦었어도 언제 잡혔는지(=언제 풀릴지) 알 수 있다. 남의 번호라 끝 9자리만, 나머지는 있음/없음만.
+                                if sx["loc"] in now04 and sx["loc"] not in prog and st.get("raw4_n", 0) < 40:
+                                    st["raw4_n"] = st.get("raw4_n", 0) + 1
+                                    r4 = sx.get("raw4") or {}
+                                    print(f"[{now()}] (확인용) 결제 중 자리 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} {seat_name(sx)}: "
+                                          f"임시번호 끝 {str(r4.get('atkt'))[-9:] if r4.get('atkt') else '없음'}, "
+                                          + ", ".join(f"{k} {'있음(' + str(len(str(r4[k]))) + '자)' if r4.get(k) else '없음'}"
+                                                      for k in ("sal", "resv", "ord", "trmn"))
+                                          + (" (처음 받은 좌석표)" if first_map else " (방금 잡힘)"))
                             for loc in now04:
                                 prog.setdefault(loc, (t_seat, not first_map))
                             win = None if pick else hold_window(seats, prog, SEATS_N, t_seat)
