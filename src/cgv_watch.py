@@ -200,35 +200,43 @@ def held_guess(x):
 
 
 def held_form(st):
-    """좌석표의 '04 진행' 좌석 수와 같다는 게 이번 실행에서 확인된 식. 없으면 None.
-    좌석표를 받을 때마다 견줘서 5번 넘게, 0이 아닌 값으로 2번 넘게 같고, 같은 비율이 80% 이상이면 믿는다."""
+    """좌석표의 '04 진행' 좌석 수와 '늘 같은 차이'로 움직인다는 게 이번 실행에서 확인된 식. 없으면 None.
+    12/21 23:32 실제 IMAX: 결제 중 0석일 때 frtmp-fr 8, 1석일 때 9 (차이 8 = 좌석표 '00 미정/N' 8석으로 보임).
+    4DX 실험 땐 차이 4였다. 그래서 값이 같은지가 아니라 '값 - 결제 중 수'가 늘 같은지를 본다.
+    5번 넘게 견줬고, 결제 중이 1석 이상일 때 2번 넘게 맞았고, 80% 이상 같은 차이면 믿는다."""
     for f in HELD_FORMS:
-        same, total, nonzero = st.get("held_stat", {}).get(f, (0, 0, 0))
-        if total >= 5 and nonzero >= 2 and same >= total * 0.8:
+        offs = st.get("held_off", {}).get(f, {})
+        total = sum(n for n, _ in offs.values())
+        if not offs:
+            continue
+        off, (n, nz) = max(offs.items(), key=lambda kv: kv[1][0])
+        if total >= 5 and nz >= 2 and n >= total * 0.8:
             return f
     return None
 
 
 def held_check(st, guess, n04, label):
-    """좌석표를 받은 김에 후보 값들과 '04 진행' 좌석 수를 견줘 적어 둔다 (요청 없음)."""
+    """좌석표를 받은 김에 후보 값들과 '04 진행' 좌석 수의 차이를 적어 둔다 (요청 없음)."""
     if not guess:
         if not st.get("held_none"):
             st["held_none"] = True
             print(f"[{now()}] (확인용) {label} 상영표에 frtmpSeatCnt·mvSeatCnt가 안 와서 결제 중 좌석 수를 셈할 수 없어요")
         return
     was = held_form(st)
-    stat = st.setdefault("held_stat", {})
+    offs = st.setdefault("held_off", {})
     for f, v in guess.items():
-        same, total, nonzero = stat.get(f, (0, 0, 0))
-        stat[f] = (same + (v == n04), total + 1, nonzero + (v == n04 and v > 0))
+        d = offs.setdefault(f, {})
+        n, nz = d.get(v - n04, (0, 0))
+        d[v - n04] = (n + 1, nz + (n04 > 0))
     n = st["held_n"] = st.get("held_n", 0) + 1
-    if n <= 10 or (n <= 300 and any(v != n04 for v in guess.values())) or n04 > 0 and n <= 300:
+    if n <= 10 or (n04 > 0 and n <= 300):
         print(f"[{now()}] (확인용) {label} 좌석표 결제 중 {n04}석 / 상영표로 셈한 값 "
               + ", ".join(f"{f}={v}" for f, v in guess.items()))
     f_now = held_form(st)
     if f_now and f_now != was:
-        s2, t2, _ = stat[f_now]
-        print(f"[{now()}] (확인용) 상영표의 {f_now} 값이 결제 중 좌석 수와 같아요 ({t2}번 중 {s2}번) "
+        d = offs[f_now]
+        off, (k, _) = max(d.items(), key=lambda kv: kv[1][0])
+        print(f"[{now()}] (확인용) 상영표의 {f_now} 값이 늘 결제 중 좌석 수 +{off}예요 ({sum(x for x, _ in d.values())}번 중 {k}번) "
               f"→ 이제 남은 수가 그대로여도 누가 자리를 잡으면 좌석표를 다시 보고, 원하는 자리면 5분 뒤 풀림을 기다려요")
 
 
