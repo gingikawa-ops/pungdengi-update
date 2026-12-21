@@ -141,6 +141,42 @@ def focus_order(rot, hot, t=None):
     return out
 
 
+NEAR_DAYS = 1      # 12/21 깅이: 상영일 전날·당일엔 취소표가 몰리니 그 날짜를 더 자주 본다 (-1 = 끔)
+
+
+def near_dates(rot, today=None):
+    """상영일까지 NEAR_DAYS일 이하(전날·당일)인 날짜들."""
+    today = today or datetime.date.today()
+    out = []
+    for x in rot:
+        if x[2]:
+            continue
+        try:
+            gap = (datetime.date(int(x[1][:4]), int(x[1][4:6]), int(x[1][6:8])) - today).days
+        except ValueError:
+            continue
+        if 0 <= gap <= NEAR_DAYS and x[1] not in out:
+            out.append(x[1])
+    return out
+
+
+def near_order(rot, near):
+    """12/21 깅이: 전날·당일 날짜(near)는 다른 날짜 사이사이에 끼워 더 자주 본다.
+    날짜 4개 중 하나면 그 날짜 2초마다·나머지 6초마다, 둘이면 3초마다·6초마다 (간격 1초 기준).
+    요청 간격(POLL_SEC)은 그대로라 CGV로 가는 요청 수는 안 늘어요."""
+    real = [x for x in rot if not x[2]]
+    if NEAR_DAYS < 0 or not near or len(real) != len(rot):
+        return rot
+    hot = [x for x in real if x[1] in near]
+    rest = [x for x in real if x[1] not in near]
+    if not rest:
+        return rot
+    out = []
+    for x in rest:
+        out += hot + [x]
+    return out
+
+
 def hold_window(seats, prog_t, n, t_now):
     """결제 중(04 진행)인 자리가 풀리면 조건 맞는 n연석이 되는지 보고, 되면 (시작, 끝, 좌석 이름들)을 돌려준다. 아니면 None.
     prog_t: 좌석 loc → (처음 본 시각, 잡히는 순간을 봤는지)."""
@@ -591,6 +627,14 @@ def seat_sort(name):
     return (name[:i], int(name[i:] or 0))
 
 
+def in_zone(name):
+    """좌석 이름이 원하는 구역(ROW_PRIORITY 열의 중앙 블럭)에 드는지. 확인용 기록에만 써요."""
+    i = len(name.rstrip("0123456789"))
+    row, no = name[:i], int(name[i:] or 0)
+    blk = CENTER_INFO.get(row) if row in ROW_PRIORITY else None
+    return bool(blk) and blk[0] <= no <= blk[1]
+
+
 def time_tier(hhmm):
     """회차 시작 시각의 순위 (0 = 13~15시, 1 = 15시 이후). 예매 대상이 아니면 None."""
     for i, (lo, hi) in enumerate(TIME_TIERS):
@@ -869,7 +913,12 @@ def ensure_login(page):
 API_STATUS_JS = """
 async (url) => {
   const r = await fetch(url, {credentials: 'include'});
-  return {status: r.status, text: await r.text()};
+  const h = {};
+  for (const k of ['cf-cache-status', 'age', 'cache-control', 'x-cache', 'x-nextjs-cache', 'etag', 'last-modified', 'date']) {
+    const v = r.headers.get(k);
+    if (v) h[k] = v;
+  }
+  return {status: r.status, text: await r.text(), headers: h};
 }
 """
 
@@ -2393,6 +2442,8 @@ def main(chosen=None, jobs=None):
         # (확인용, 12/21) CGV로 실제 나간 요청 수를 주소별로 세어 처음 10분 뒤, 그 뒤 1시간마다 적는다.
         # 요청을 더 보내지 않고 세기만 한다. 날짜 한 번 누를 때 화면이 몇 개를 보내는지 알아서 줄일 곳을 찾으려는 것.
         req_n, req_from, req_next = {}, [time.time()], [time.time() + 600]
+        cache_hdr = [None, []]          # 상영표 응답 머리말(마지막으로 찍은 것), age 값들
+        life_n = []                     # 풀린 좌석이 다시 잡히기까지 걸린 초 (확인용, 한 시간마다 요약)
 
         def count_req(r):
             try:
@@ -2413,6 +2464,18 @@ def main(chosen=None, jobs=None):
                   + ", ".join(f"{k} {v}" for k, v in top[:8]) + (f", 그 밖 {sum(v for _, v in top[8:])}" if len(top) > 8 else ""))
             req_n.clear()
             req_from[0], req_next[0] = time.time(), time.time() + 3600
+            if cache_hdr[1]:
+                ages = cache_hdr[1]
+                print(f"[{now()}] (확인용) 상영표 age 값 {len(ages)}번 중 0이 아닌 것 {sum(1 for a in ages if a not in ('0', ''))}번, "
+                      f"가장 큰 값 {max(ages, key=lambda a: int(a) if a.isdigit() else -1)}")
+                cache_hdr[1].clear()
+            if life_n:
+                b = [0, 0, 0, 0, 0]
+                for v in life_n:
+                    b[0 if v < 5 else 1 if v < 10 else 2 if v < 30 else 3 if v < 120 else 4] += 1
+                print(f"[{now()}] (확인용) 풀린 좌석이 다시 잡히기까지 {len(life_n)}건: 5초 안 {b[0]}, 5~10초 {b[1]}, "
+                      f"10~30초 {b[2]}, 30초~2분 {b[3]}, 2분 넘게 {b[4]} (좌석을 다시 보는 간격만큼 오차 있음)")
+                life_n.clear()
 
         try:
             page.context.on("request", count_req)
@@ -2442,6 +2505,18 @@ def main(chosen=None, jobs=None):
                                              f"&siteNo={th['site_no']}&scnYmd={d}&rtctlScopCd=08")
             if r["status"] == 403 and is_block_text(r["text"]):
                 raise Blocked("HTTP 403 이용 제한 화면")
+            # 12/21: 상영표가 중간(Cloudflare·CGV 서버)에 몇 초씩 저장돼 나오는지 알아 두려고 응답 머리말을 남긴다 (요청 추가 없음).
+            # 저장돼 나온다면 같은 날짜를 그보다 자주 물어도 새 소식이 없다는 뜻이라, 여러 날짜 순서를 정할 근거가 돼요.
+            try:
+                hd = {k: v for k, v in (r.get("headers") or {}).items() if k != "date"}
+                sig_h = tuple(sorted((k, v) for k, v in hd.items() if k not in ("age", "etag", "last-modified")))
+                if sig_h != cache_hdr[0]:
+                    cache_hdr[0] = sig_h
+                    print(f"[{now()}] (확인용) 상영표 응답 머리말: " + (", ".join(f"{k}={v}" for k, v in sorted(hd.items())) or "저장 관련 표시 없음"))
+                if "age" in hd:
+                    cache_hdr[1].append(hd["age"])
+            except Exception:
+                pass
             try:
                 return json.loads(r["text"]).get("data") or []
             except ValueError:
@@ -2542,7 +2617,14 @@ def main(chosen=None, jobs=None):
                 for (hd, _), (a, b, _n) in hot.items():
                     pa, pb = hot_dates.get(hd, (a, b))
                     hot_dates[hd] = (min(pa, a), max(pb, b))
-                for _th, d, dummy in focus_order(rotation_for(cycle, opened), hot_dates):
+                rot_now = rotation_for(cycle, opened)
+                near = near_dates(rot_now) if NEAR_DAYS >= 0 else []
+                if near != st.get("near_said"):
+                    st["near_said"] = near
+                    if near:
+                        print(f"\n[{now()}] 📅 상영일이 가까운 {', '.join(str(int(x[6:])) + '일' for x in near)}을(를) "
+                              f"다른 날짜 사이사이에 끼워 더 자주 봐요 (요청 수는 그대로)")
+                for _th, d, dummy in focus_order(near_order(rot_now, near), hot_dates):
                     if dummy:
                         if (not btn or DIRECT_ASK) and st.get("api_fail", 0) < 3 and cycle > 1:
                             continue               # 직접 묻는 중 → 눌러 둘 필요 없음
@@ -2694,6 +2776,8 @@ def main(chosen=None, jobs=None):
                         free_now = {seat_name(s) for s in ok}
                         free_before = free_seen.get(key)
                         free_seen[key] = free_now
+                        seen_t = st.setdefault("free_t", {})    # 이 회차 좌석표를 지난번 받은 시각 (확인용)
+                        prev_t, seen_t[key] = seen_t.get(key), time.time()
                         # 12/20: 사라진 때를 적어 두고, 다시 풀리면 얼마 만인지 같이 남긴다 (CGV 임시 잡기 5분 뒤 풀림을 재려고. 요청 없음)
                         gone_at = st.setdefault("gone", {})
                         back = ""
@@ -2710,8 +2794,21 @@ def main(chosen=None, jobs=None):
                         if free_before is not None:
                             t_now = time.time()
                             stus_of = {seat_name(sx): f"{sx.get('stus')} {sx.get('stnm')}" for sx in seats}
+                            born = st.setdefault("born", {})     # 12/21: 풀린 좌석이 언제 다시 잡히는지 재려고 (요청 없음)
                             for nm in free_before - free_now:
                                 gone_at[(key, nm)] = (t_now, stus_of.get(nm, "?"))
+                                t_b = born.pop((key, nm), None)
+                                if t_b is not None:
+                                    life = t_now - t_b
+                                    life_n.append(life)
+                                    if in_zone(nm):
+                                        print(f"[{now()}] (확인용) 원하는 구역 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} {nm}이(가) "
+                                              f"풀린 지 {int(life)}초 만에 다시 잡혔어요 (좌석표를 다시 본 간격 약 {int(t_now - (prev_t or t_now))}초)")
+                            for nm in free_now - free_before:
+                                born[(key, nm)] = t_now
+                            if len(born) > 3000:
+                                for k in [k for k, v in born.items() if t_now - v > 3600]:
+                                    del born[k]
                             hit = [gone_at.pop((key, nm)) for nm in free_now - free_before if (key, nm) in gone_at]
                             hit = [(t_now - t0, sn) for t0, sn in hit if t_now - t0 < 1800]
                             if hit:
