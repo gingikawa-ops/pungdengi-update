@@ -177,6 +177,30 @@ def near_order(rot, near):
     return out
 
 
+MV_FETCH_GAP = 5     # mvSeatCnt가 늘어서 좌석표를 다시 받는 건 이 초에 한 번까지만 (요청이 확 늘지 않게)
+
+
+def mv_trusted(st):
+    """상영표의 mvSeatCnt가 좌석표의 '04 진행' 좌석 수와 같다는 게 이번 실행에서 확인됐는지.
+    좌석표를 받을 때마다 견줘서 5번 넘게, 0이 아닌 값으로 2번 넘게 같고, 같은 비율이 80% 이상이면 믿는다."""
+    same, total, nonzero = st.get("mv_stat", (0, 0, 0))
+    return total >= 5 and nonzero >= 2 and same >= total * 0.8
+
+
+def mv_check(st, mv, n04, label):
+    """좌석표를 받은 김에 mvSeatCnt와 '04 진행' 좌석 수를 견줘 적어 둔다 (요청 없음)."""
+    same, total, nonzero = st.get("mv_stat", (0, 0, 0))
+    was = mv_trusted(st)
+    st["mv_stat"] = (same + (mv == n04), total + 1, nonzero + (mv == n04 and mv > 0))
+    if total < 10 or (mv != n04 and total < 200):
+        print(f"[{now()}] (확인용) {label} 상영표 mvSeatCnt {mv} / 좌석표 결제 중 {n04}석"
+              + ("" if mv == n04 else " (다름)"))
+    if not was and mv_trusted(st):
+        s2, t2, _ = st["mv_stat"]
+        print(f"[{now()}] (확인용) mvSeatCnt가 결제 중 좌석 수와 같아요 ({t2}번 중 {s2}번) "
+              f"→ 이제 남은 수가 그대로여도 누가 자리를 잡으면 좌석표를 다시 보고, 원하는 자리면 5분 뒤 풀림을 기다려요")
+
+
 def hold_window(seats, prog_t, n, t_now):
     """결제 중(04 진행)인 자리가 풀리면 조건 맞는 n연석이 되는지 보고, 되면 (시작, 끝, 좌석 이름들)을 돌려준다. 아니면 None.
     prog_t: 좌석 loc → (처음 본 시각, 잡히는 순간을 봤는지)."""
@@ -2737,6 +2761,25 @@ def main(chosen=None, jobs=None):
                         key = (d, x["scnSseq"])
                         fr = int(x.get("frSeatCnt") or 0)
                         summary.append(f"{hhmm[:2]}:{hhmm[2:]}={fr}")
+                        # 12/21 깅이 "더 파고들어": 상영표 응답의 mvSeatCnt(CGV 화면은 안 쓰는 값)가 '결제 중(04) 좌석 수'로 보인다.
+                        # 맞다면 남은 수가 그대로여도(풀리자마자 4초 안에 남이 잡은 경우) 누가 잡았다는 걸 상영표만으로 안다.
+                        # → 좌석표를 한 번 받아 그 자리가 원하는 자리면 5분 뒤 풀림 집중 보기(⏳)를 건다. 같은지 확인되기 전엔 적기만 한다.
+                        mv = x.get("mvSeatCnt")
+                        mv = int(mv) if str(mv if mv is not None else "").isdigit() else None
+                        mv_seen = st.setdefault("mv", {})
+                        mv_prev = mv_seen.get(key)
+                        if mv is not None:
+                            mv_seen[key] = mv
+                            if mv_prev is not None and mv > mv_prev and key in known and fr == known[key]:
+                                trust = mv_trusted(st)
+                                go = trust and time.time() - st.get("mv_fetch_t", 0) >= MV_FETCH_GAP
+                                st["mv_hidden"] = st.get("mv_hidden", 0) + 1
+                                if st["mv_hidden"] <= 50 or go:
+                                    print(f"[{now()}] (확인용) {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} 남은 수는 {fr}석 그대로인데 "
+                                          f"mvSeatCnt {mv_prev}→{mv}" + (" → 좌석표를 다시 봐요" if go else ""))
+                                if go:
+                                    st["mv_fetch_t"] = time.time()
+                                    recheck.add(key)
                         if (key in known and fr == known[key] and key not in recheck
                                 and visits[d] % FULL_RECHECK_EVERY != 0):
                             if key in seat_cache:
@@ -2756,6 +2799,8 @@ def main(chosen=None, jobs=None):
                             prog = st.setdefault("prog", {}).setdefault(key, {})
                             first_map = key not in free_seen
                             now04 = {sx["loc"] for sx in seats if sx.get("stus") == "04"}
+                            if mv is not None:
+                                mv_check(st, mv, len(now04), f"{int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}")
                             for loc in list(prog):
                                 if loc not in now04:
                                     del prog[loc]
