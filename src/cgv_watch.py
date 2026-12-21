@@ -53,6 +53,9 @@ TIME_TIERS = [("1300", "1500"), ("1501", "2959")]
 # 새벽 회차 빼기: 이 구간 [시작, 끝)에 시작하는 회차는 예매 안 함 (CGV의 '2430' 같은 표기는 '0030'으로 보고 비교).
 # None 이면 끔. 2026-12-09 가원 님 요청, 기본 00:00~06:00
 NIGHT_SKIP = ("0000", "0600")
+# 쉬는 시간: 이 구간 [시작, 끝)에는 CGV에 묻지 않고 쉰다 (로그인 유지를 위해 20분마다 화면만 한 번 새로 엶). None 이면 끔.
+# 2026-12-21 깅이 결정: 하루 반 넘게 쉬지 않고 1초마다 물어 두 번째로 이용 제한됨 → 풀리는 좌석이 가장 적은 새벽 4~6시에 쉰다.
+REST_HOURS = ("0400", "0600")
 
 # 좌석 조건
 SEATS_N = 2                      # 무조건 2연석
@@ -240,7 +243,8 @@ def apply_settings(s):
     print(f"[{now()}] 설정: {THEATERS[0]['name']} / '{MOVIE_KEYWORD}' {SCREEN_KEYWORD or '(전체 상영관)'} / "
           f"{', '.join(d[4:6] + '/' + d[6:] for d in DATES)} / {tiers}"
           + (f" / 새벽 {NIGHT_SKIP[0][:2]}:{NIGHT_SKIP[0][2:]}~{NIGHT_SKIP[1][:2]}:{NIGHT_SKIP[1][2:]} 시작 회차 빼기"
-             if NIGHT_SKIP else " / 새벽 회차 빼기 꺼짐") + "\n"
+             if NIGHT_SKIP else " / 새벽 회차 빼기 꺼짐")
+          + (f" / {REST_HOURS[0][:2]}:{REST_HOURS[0][2:]}~{REST_HOURS[1][:2]}:{REST_HOURS[1][2:]} 쉬기" if REST_HOURS else "") + "\n"
           f"            좌석 {SEATS_N}연석, 열 {'>'.join(ROW_PRIORITY)}, "
           f"범위 {('%d~%d번' % CENTER_BLOCK) if CENTER_BLOCK else '자동(가운데 블럭)'}, "
           f"정중앙 {','.join(map(str, CENTER_SEATS))}, 감시 간격 {POLL_SEC}초")
@@ -592,6 +596,15 @@ def time_tier(hhmm):
         if lo <= hhmm[:4] <= hi:
             return i
     return None
+
+
+def in_rest(t=None):
+    """지금(또는 t, datetime)이 쉬는 시간이면 True. 23:00~01:00처럼 자정을 넘는 구간도 됨."""
+    if not REST_HOURS:
+        return False
+    hm = (t or datetime.datetime.now()).strftime("%H%M")
+    lo, hi = REST_HOURS
+    return lo <= hm < hi if lo < hi else (hm >= lo or hm < hi)
 
 
 def night_skipped(hhmm):
@@ -2375,6 +2388,7 @@ def main(chosen=None, jobs=None):
               f"{', '.join(d[6:] + '일' for d in DATES)} / 열 {'>'.join(ROW_PRIORITY)} / 중앙블럭 2연석 (Ctrl+C로 종료)\n")
 
         last_click = [time.time()]             # 시작 화면이 방금 날짜를 하나 띄웠어요
+        resting = [False]                      # 쉬는 시간(REST_HOURS) 안인지
         err_times, slow_until = [], [0.0]      # 오류가 잦으면 잠시 천천히 (아래 except)
 
         def paced_refresh(page, th, d):
@@ -2438,6 +2452,21 @@ def main(chosen=None, jobs=None):
                 st["reset"] = time.time()
             try:
                 if time.time() - page_opened_at > RELOAD_PAGE_EVERY_MIN * 60:
+                    back_to_watch()
+                if in_rest():
+                    # 쉬는 시간: 상영표·좌석을 묻지 않는다. 위의 20분마다 화면 새로 열기만 남겨 로그인이 풀리는 걸 막는다.
+                    if not resting[0]:
+                        resting[0] = True
+                        print(f"\n[{now()}] 😴 쉬는 시간이에요 ({REST_HOURS[0][:2]}:{REST_HOURS[0][2:]}~{REST_HOURS[1][:2]}:{REST_HOURS[1][2:]}). "
+                              f"CGV에 묻지 않고 기다렸다가 끝나면 저절로 다시 감시해요.")
+                    page.wait_for_timeout(20000)
+                    continue
+                if resting[0]:
+                    resting[0] = False
+                    for s_ in states:              # 쉬는 동안 바뀐 좌석을 '방금 풀림'으로 잘못 재지 않게
+                        for k_ in ("prog", "gone", "free", "known", "cache"):   # 좌석도 처음부터 다시 받는다 (2시간 전 좌석으로 예매 시도하지 않게)
+                            s_.get(k_, {}).clear()
+                    print(f"\n[{now()}] ⏰ 쉬는 시간이 끝나서 다시 감시해요.")
                     back_to_watch()
                 if st.pop("want_reload", False):
                     back_to_watch()             # 직접 물어봐서 찾은 새 날짜의 버튼을 화면에 띄운다
