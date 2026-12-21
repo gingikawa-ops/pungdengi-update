@@ -232,6 +232,25 @@ def held_check(st, guess, n04, label):
               f"→ 이제 남은 수가 그대로여도 누가 자리를 잡으면 좌석표를 다시 보고, 원하는 자리면 5분 뒤 풀림을 기다려요")
 
 
+# 12/21 깅이 결정 '그 초에 4날짜 동시에': CGV는 결제 안 한 임시 잡기를 1분에 한 번 한꺼번에 푼다
+# (12/20~21 기록 148건: 발견 시각이 매분 02~10초 1건, 12~15초 43건, 12~24초 62%). 그 직후에 감시 날짜를 한꺼번에 묻고,
+# 물은 날짜 수만큼 쉬어서 1분 요청 수는 그대로 둔다. 회사 PC 시계 기준이라 시계가 틀어지면 이 값을 바꿔야 한다. 0보다 작으면 끔.
+BURST_AT_SEC = 12.5
+
+
+def burst_target(t_next, done_t, at=None):
+    """다음 요청을 보낼 시각(t_next)이 '매분 풀리는 초'에 걸리면 그 시각(초 단위 시각)을, 아니면 None.
+    t_next부터 1.5초 안에 그 초가 오거나 막 지났을(1초 안) 때만. 같은 분에 두 번 하지 않는다(done_t)."""
+    at = BURST_AT_SEC if at is None else at
+    if at < 0:
+        return None
+    base = t_next - (t_next % 60)
+    for tgt in (base + at, base + 60 + at):
+        if -1.0 <= tgt - t_next <= 1.5 and abs(tgt - done_t) > 30:
+            return tgt
+    return None
+
+
 def hold_window(seats, prog_t, n, t_now):
     """결제 중(04 진행)인 자리가 풀리면 조건 맞는 n연석이 되는지 보고, 되면 (시작, 끝, 좌석 이름들)을 돌려준다. 아니면 None.
     prog_t: 좌석 loc → (처음 본 시각, 잡히는 순간을 봤는지)."""
@@ -967,6 +986,23 @@ def ensure_login(page):
 
 
 # ------------------------- 극장별 예매 화면 -------------------------
+# 12/21 깅이 '그 초에 4날짜 동시에': 여러 날짜 상영표를 한꺼번에 받는다 (하나가 안 돼도 나머지는 받음)
+API_BURST_JS = """
+async (urls) => Promise.all(urls.map(async (u) => {
+  try {
+    const r = await fetch(u, {credentials: 'include'});
+    const h = {};
+    for (const k of ['cf-cache-status', 'age', 'cache-control', 'x-cache', 'x-nextjs-cache', 'etag', 'last-modified']) {
+      const v = r.headers.get(k);
+      if (v) h[k] = v;
+    }
+    return {status: r.status, text: await r.text(), headers: h};
+  } catch (e) {
+    return {status: 0, text: String(e), headers: {}};
+  }
+}))
+"""
+
 API_STATUS_JS = """
 async (url) => {
   const r = await fetch(url, {credentials: 'include'});
@@ -2500,6 +2536,11 @@ def main(chosen=None, jobs=None):
         # 요청을 더 보내지 않고 세기만 한다. 날짜 한 번 누를 때 화면이 몇 개를 보내는지 알아서 줄일 곳을 찾으려는 것.
         req_n, req_from, req_next = {}, [time.time()], [time.time() + 600]
         cache_hdr = [None, []]          # 상영표 응답 머리말(마지막으로 찍은 것), age 값들
+        burst_off = [BURST_AT_SEC < 0]  # 한꺼번에 묻기가 한 번이라도 탈이 나면 이번 실행에선 끔
+        burst_fail = [0]
+        burst_tried = set()             # 한꺼번에 받은 것 중 이미 차례를 준 (극장, 날짜)
+        burst_box, burst_done, burst_n = {}, [0.0], [0]   # 한꺼번에 받아 둔 상영표 (극장, 날짜) → (시각, 응답) / 마지막으로 한 때 / 횟수
+        sweep_secs = []                 # 5분 넘겨 풀린 자리를 발견한 시각의 초 (확인용, 매분 풀리는 초가 맞는지)
         life_n = []                     # 풀린 좌석이 다시 잡히기까지 걸린 초 (확인용, 한 시간마다 요약)
 
         def count_req(r):
@@ -2526,6 +2567,14 @@ def main(chosen=None, jobs=None):
                 print(f"[{now()}] (확인용) 상영표 age 값 {len(ages)}번 중 0이 아닌 것 {sum(1 for a in ages if a not in ('0', ''))}번, "
                       f"가장 큰 값 {max(ages, key=lambda a: int(a) if a.isdigit() else -1)}")
                 cache_hdr[1].clear()
+            if sweep_secs:
+                cnt = {}
+                for v in sweep_secs:
+                    cnt[v] = cnt.get(v, 0) + 1
+                print(f"[{now()}] (확인용) 5분 넘겨 풀린 자리를 발견한 초 {len(sweep_secs)}건: "
+                      + ", ".join(f"{k}초×{v}" for k, v in sorted(cnt.items()))
+                      + (f" / 한꺼번에 묻기 {burst_n[0]}번" if burst_n[0] else ""))
+                sweep_secs.clear()
             if life_n:
                 b = [0, 0, 0, 0, 0]
                 for v in life_n:
@@ -2553,13 +2602,60 @@ def main(chosen=None, jobs=None):
         def paced_api(page, th, d):
             """날짜 버튼이 아직 없는(안 열린) 날짜의 상영표를 화면을 거치지 않고 직접 물어봅니다 (12/18 깅이).
             날짜 버튼 누르기와 같은 간격(POLL_SEC)을 지켜요. 주소는 설정 화면(cgv_gui)이 상영표를 받을 때 쓰는 것과 같아요."""
-            gap = max(POLL_SEC, SLOW_POLL_SEC) if time.time() < slow_until[0] else POLL_SEC
-            wait = gap - (time.time() - last_click[0])
-            if wait > 0:
-                page.wait_for_timeout(int(wait * 1000))
-            last_click[0] = time.time()
-            r = page.evaluate(API_STATUS_JS, "/api/v1/booking/searchMovScnInfo?coCd=A420"
-                                             f"&siteNo={th['site_no']}&scnYmd={d}&rtctlScopCd=08")
+            url_of = lambda x: ("/api/v1/booking/searchMovScnInfo?coCd=A420"                     # noqa: E731
+                                f"&siteNo={th['site_no']}&scnYmd={x}&rtctlScopCd=08")
+            box_key = (th["site_no"], d)
+            r = None
+            if box_key in burst_box and time.time() - burst_box[box_key][0] < 1.5:
+                r = burst_box.pop(box_key)[1]          # 방금 한꺼번에 받아 둔 것 (요청 없음)
+            slow = time.time() < slow_until[0]
+            gap = max(POLL_SEC, SLOW_POLL_SEC) if slow else POLL_SEC
+            if r is None and not slow:
+                # 매분 자리가 한꺼번에 풀리는 초가 다가왔으면 그때까지 기다렸다가 열린 날짜를 한꺼번에 묻는다.
+                t_next = max(time.time(), last_click[0] + gap)
+                tgt = burst_target(t_next, burst_done[0])
+                ds = [x for x in DATES if x in st.get("btn", ())]
+                if tgt is not None and d in ds and len(ds) > 1 and not burst_off[0]:
+                    try:
+                        if tgt > time.time():
+                            page.wait_for_timeout(int((tgt - time.time()) * 1000))
+                        burst_done[0] = tgt
+                        t_b = time.time()
+                        res = page.evaluate(API_BURST_JS, [url_of(x) for x in ds])
+                        # 물은 날짜 수만큼 쉰다: 다음 요청은 (날짜 수 × 간격) 뒤 → 1분 요청 수는 그대로
+                        last_click[0] = t_b + (len(ds) - 1) * gap
+                        burst_box.clear()
+                        burst_tried.clear()
+                        for x, rx in zip(ds, res):
+                            if rx.get("status") == 403 and is_block_text(rx.get("text") or ""):
+                                raise Blocked("HTTP 403 이용 제한 화면")
+                            if rx.get("status") == 200 and x != d:
+                                burst_box[(th["site_no"], x)] = (time.time(), rx)
+                        burst_n[0] += 1
+                        if burst_n[0] == 1:
+                            print(f"\n[{now()}] ⚡ 매분 {int(BURST_AT_SEC)}초쯤(결제 안 한 자리가 한꺼번에 풀리는 때)에는 "
+                                  f"{len(ds)}날짜를 동시에 봐요 → 그 뒤 {len(ds) - 1}초는 쉬어서 요청 수는 그대로예요")
+                        r = res[ds.index(d)]
+                        if r.get("status") == 0:
+                            raise RuntimeError(f"한꺼번에 묻기 실패: {str(r.get('text'))[:100]}")
+                    except Blocked:
+                        raise
+                    except Exception as e:
+                        if browser_gone(e):
+                            raise
+                        # 한꺼번에 묻기가 3번 안 되면 이번 실행에선 끄고 예전처럼 하나씩 묻는다 (직접 묻기 실패로 세지 않게)
+                        burst_fail[0] += 1
+                        burst_off[0] = burst_fail[0] >= 3
+                        burst_box.clear()
+                        r = None
+                        print(f"\n[{now()}] (한꺼번에 묻기) 못 받았어요 {burst_fail[0]}/3: {str(e)[:120]}"
+                              + (" → 이번 실행에선 하나씩 물어요" if burst_off[0] else ""))
+            if r is None:
+                wait = gap - (time.time() - last_click[0])
+                if wait > 0:
+                    page.wait_for_timeout(int(wait * 1000))
+                last_click[0] = time.time()
+                r = page.evaluate(API_STATUS_JS, url_of(d))
             if r["status"] == 403 and is_block_text(r["text"]):
                 raise Blocked("HTTP 403 이용 제한 화면")
             # 12/21: 상영표가 중간(Cloudflare·CGV 서버)에 몇 초씩 저장돼 나오는지 알아 두려고 응답 머리말을 남긴다 (요청 추가 없음).
@@ -2681,7 +2777,17 @@ def main(chosen=None, jobs=None):
                     if near:
                         print(f"\n[{now()}] 📅 상영일이 가까운 {', '.join(str(int(x[6:])) + '일' for x in near)}을(를) "
                               f"다른 날짜 사이사이에 끼워 더 자주 봐요 (요청 수는 그대로)")
-                for _th, d, dummy in focus_order(near_order(rot_now, near), hot_dates):
+                rot_q, qi = list(focus_order(near_order(rot_now, near), hot_dates)), 0
+                while qi < len(rot_q):
+                    _th, d, dummy = rot_q[qi]
+                    qi += 1
+                    # 방금 한꺼번에 받아 둔 날짜가 있으면 식기 전에 그것부터 본다 (지금 차례는 그다음에)
+                    fresh = [k for k, v in burst_box.items()
+                             if k[0] == site and time.time() - v[0] < 1.5 and k not in burst_tried]
+                    if fresh and (dummy or (site, d) not in fresh):
+                        qi -= 1
+                        d, dummy = fresh[0][1], False
+                    burst_tried.add((site, d))
                     if dummy:
                         if (not btn or DIRECT_ASK) and st.get("api_fail", 0) < 3 and cycle > 1:
                             continue               # 직접 묻는 중 → 눌러 둘 필요 없음
@@ -2902,6 +3008,8 @@ def main(chosen=None, jobs=None):
                             hit = [(t_now - t0, sn) for t0, sn in hit if t_now - t0 < 1800]
                             if hit:
                                 a, sn = min(hit)
+                                if 290 <= a <= 420:
+                                    sweep_secs.append(datetime.datetime.now().second)
                                 back = f", 사라진 지 {int(a) // 60}분 {int(a) % 60}초 만에 다시 풀림(그동안 상태 {sn})"
                             if len(gone_at) > 2000:
                                 for k in [k for k, v in gone_at.items() if t_now - v[0] > 1800]:
