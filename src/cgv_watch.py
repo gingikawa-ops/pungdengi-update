@@ -75,6 +75,7 @@ SEAT_PICK_TRIES = 3              # 좌석창에서 '이미 예매 중'이 뜨면
 PERSON_LABELS = ["일반", "성인"]   # 인원 선택에서 누를 종류 (앞에서부터 찾음)
 GO_TO_TOSS_QR = True             # 안내창 [결제하기] -> 결제수단 toss -> 전체 약관 동의 -> [N원 결제하기]
                                  # -> 토스 QR코드를 텔레그램으로 전송 (휴대폰으로 스캔해서 직접 결제)
+DIRECT_ASK = True                # 열린 날짜의 상영표도 날짜 버튼을 누르지 않고 직접 물어봄 (12/21, 요청 절반. 3번 연달아 안 되면 그 실행은 누르기로)
 DIRECT_HOLD = True               # 자리를 보면 화면보다 먼저 '자리 잡기 요청'을 바로 보냄 (12/18 실제 확인, 항상 켬. 안 되면 화면 방식으로 넘어감)
 VOUCHER = False                  # True: 결제 화면에서 IMAX 영화관람권을 인원수만큼 적용하고, 0원이면 결제까지 (안 되면 토스 QR로)
 QR_RESEND_MIN = 3                # QR을 보낸 뒤 결제를 기다리는 시간(분). 지나면 자리를 놓고 감시로 돌아감
@@ -2543,8 +2544,8 @@ def main(chosen=None, jobs=None):
                     hot_dates[hd] = (min(pa, a), max(pb, b))
                 for _th, d, dummy in focus_order(rotation_for(cycle, opened), hot_dates):
                     if dummy:
-                        if not btn and st.get("api_fail", 0) < 3 and cycle > 1:
-                            continue               # 감시 날짜가 아직 다 안 열려 직접 묻는 중 → 눌러 둘 필요 없음
+                        if (not btn or DIRECT_ASK) and st.get("api_fail", 0) < 3 and cycle > 1:
+                            continue               # 직접 묻는 중 → 눌러 둘 필요 없음
                         # 날짜를 하나만 골랐을 때: 다음 날을 한 번 눌러 둬야 다시 눌렀을 때 새로고침돼요
                         if pending_signal and cycle % SIGNAL_EVERY == 0:
                             continue               # 방금 신호용 날짜를 눌렀으니 생략
@@ -2564,7 +2565,34 @@ def main(chosen=None, jobs=None):
                     # 예전엔 5초마다 날짜 목록 확인 → 화면 새로 열기라 열린 뒤 3~9초(하나도 안 열렸으면 30초) 늦었다.
                     if d not in btn and page.evaluate(DATE_READY_JS, d[6:]):
                         btn.add(d)
-                    if d in btn:
+                    # 12/21 깅이: 열린 날짜도 날짜 버튼을 누르지 않고 직접 물어본다. 날짜를 누르면 CGV 화면이
+                    # searchSscnsSchdExistList를 같이 보내 요청이 2배가 됐다(10분에 597+597). 간격은 그대로.
+                    # 직접 묻기가 3번 연달아 안 되면 이번 실행에선 예전처럼 날짜를 누른다.
+                    ask = DIRECT_ASK and st.get("api_fail", 0) < 3
+                    if d in btn and ask:
+                        if not has_login_cookie(page):
+                            raise LoggedOut()
+                        try:
+                            data = paced_api(page, th, d)
+                            if d in announced and not any(MOVIE_KEYWORD in (x.get("movNm") or x.get("prodNm") or "")
+                                                          and hall_match(SCREEN_KEYWORD, x.get("scnsNm")) for x in data):
+                                raise RuntimeError("전에 보이던 회차가 하나도 안 왔어요")   # 빈 답을 '회차 없음'으로 믿지 않게
+                            st["api_fail"] = 0
+                        except Blocked:
+                            raise
+                        except Exception as e:
+                            if browser_gone(e):
+                                raise
+                            st["api_fail"] = st.get("api_fail", 0) + 1
+                            print(f"\n[{now()}] (직접 묻기) {d[6:]}일 상영표를 못 받았어요 {st['api_fail']}/3: {str(e)[:120]}"
+                                  + (" → 이번 실행에선 날짜를 눌러서 확인해요" if st["api_fail"] >= 3 else ""))
+                            continue
+                        if CUR["date"] == d:
+                            CUR["date"] = "?"      # 화면의 이 날짜 상영표는 오래된 것 → 예매할 땐 날짜를 다시 눌러 새로 받게
+                        if not st.get("ask_said"):
+                            st["ask_said"] = True
+                            print(f"\n[{now()}] ⚡ 날짜를 누르지 않고 상영표를 직접 물어봐요 (요청 줄이기)")
+                    elif d in btn:
                         try:
                             data, _ = paced_refresh(page, th, d)
                         except DateNotOpen:
