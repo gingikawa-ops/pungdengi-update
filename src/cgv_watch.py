@@ -1967,6 +1967,26 @@ def dump_api_list(page):
         print(f"[{now()}] (확인용) CGV 주소 목록 못 뽑음: {str(e)[:100]}")
 
 
+RAW_SAVED = set()    # 이번 실행에서 이미 남긴 원문 종류
+
+
+def dump_raw(kind, text):
+    """12/21 깅이 "원문 더 뒤져보자": CGV 응답 원문을 종류마다 한 번씩 화면기록에 남긴다 (요청 없음, 이미 받은 것만).
+    예매요청기록은 응답을 3,000자에서 잘라 뒤쪽 항목을 못 봤다. 실패해도 감시는 그대로."""
+    import os
+    if kind in RAW_SAVED or not text:
+        return
+    RAW_SAVED.add(kind)
+    try:
+        os.makedirs("화면기록", exist_ok=True)
+        path = os.path.join("화면기록", f"CGV_{datetime.datetime.now():%Y%m%d_%H%M%S}_{kind}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(hide_private(text)[:1_500_000])
+        print(f"[{now()}] (확인용) CGV 응답 원문({kind})을 남겼어요 → {path}")
+    except Exception as e:
+        print(f"[{now()}] (확인용) CGV 응답 원문({kind}) 못 남김: {str(e)[:100]}")
+
+
 def watch_cust(page):
     """사이트가 보내는 요청 주소의 custNo(회원 번호)를 한 번 읽어 둡니다 (바로 잡기 요청에 필요)."""
     def grab(r):
@@ -2658,6 +2678,8 @@ def main(chosen=None, jobs=None):
                 r = page.evaluate(API_STATUS_JS, url_of(d))
             if r["status"] == 403 and is_block_text(r["text"]):
                 raise Blocked("HTTP 403 이용 제한 화면")
+            if r.get("status") == 200:
+                dump_raw("상영표원문", r.get("text"))
             # 12/21: 상영표가 중간(Cloudflare·CGV 서버)에 몇 초씩 저장돼 나오는지 알아 두려고 응답 머리말을 남긴다 (요청 추가 없음).
             # 저장돼 나온다면 같은 날짜를 그보다 자주 물어도 새 소식이 없다는 뜻이라, 여러 날짜 순서를 정할 근거가 돼요.
             try:
@@ -2939,6 +2961,11 @@ def main(chosen=None, jobs=None):
                             prog = st.setdefault("prog", {}).setdefault(key, {})
                             first_map = key not in free_seen
                             now04 = {sx["loc"] for sx in seats if sx.get("stus") == "04"}
+                            raw_kind = "좌석표원문_결제중있음" if now04 else "좌석표원문"
+                            if raw_kind not in RAW_SAVED:
+                                dump_raw(raw_kind, page.evaluate(
+                                    "(k) => (window.__pdSeatRaw && window.__pdSeatRaw.get(k)) || ''",
+                                    f"{d}_{x['scnsNo']}_{x['scnSseq']}"))
                             held_check(st, guess, len(now04), f"{int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}")
                             for loc in list(prog):
                                 if loc not in now04:
