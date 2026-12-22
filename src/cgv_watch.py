@@ -1688,6 +1688,16 @@ def pay_with_toss(page, reason, seat_line, n=None):
 # 예매 단계별 시간 (2026-12-09: 발견→좌석 선택에 3초쯤 걸려서 어디서 드는지 다음 예매 때 확인용)
 BOOK_T, BOOK_MARKS = [0.0], []
 FOUND_T = [None]        # 이번 자리를 발견한 시각 (발견 → 예매 진입까지 걸린 시간 기록용)
+FOUND_NOTE = [""]       # 발견까지 걸린 시간 (그 날짜를 직전에 본 뒤 몇 초 / 상영표 받고 자리를 고르기까지 몇 초)
+
+
+def show_order(shows, known, d):
+    """회차를 볼 순서: 남은 좌석 수가 늘어난(자리가 풀린) 회차 먼저, 그다음 시작 시각 순.
+    12/23: 줄어든 회차의 좌석표를 먼저 받느라 풀린 회차 자리를 0.1~0.2초 늦게 잡지 않게."""
+    def up(x):
+        k = (d, x["scnSseq"])
+        return k in known and int(x.get("frSeatCnt") or 0) > known[k]
+    return sorted(shows, key=lambda x: (not up(x), x["scnsrtTm"]))
 
 
 def bmark(name):
@@ -2118,8 +2128,9 @@ def book(page, th, show, seats, *a, **k):
     BOOK_T[0] = time.time()
     BOOK_MARKS.clear()
     if FOUND_T[0]:
-        BOOK_MARKS.append(f"(발견→진입 {BOOK_T[0] - FOUND_T[0]:.2f})")
+        BOOK_MARKS.append(f"(발견→진입 {BOOK_T[0] - FOUND_T[0]:.2f}" + (f", {FOUND_NOTE[0]}" if FOUND_NOTE[0] else "") + ")")
         FOUND_T[0] = None
+    FOUND_NOTE[0] = ""
     HELD[0] = None
     if direct_hold(page, show, seats):
         try:
@@ -2571,6 +2582,27 @@ def main(chosen=None, jobs=None):
         sweep_secs = []                 # 5분 넘겨 풀린 자리를 발견한 시각의 초 (확인용, 매분 풀리는 초가 맞는지)
         life_n = []                     # 풀린 좌석이 다시 잡히기까지 걸린 초 (확인용, 한 시간마다 요약)
 
+        hold_said = [None, 0.0, time.time()]    # 바로 잡기 준비 상태를 적었는지 / 마지막으로 찾아본 때 / 시작한 때
+
+        def hold_ready():
+            """바로 잡기는 회원 번호를 알아야 보낼 수 있다. 모르면 예전 화면 방식(1.5초~)으로 떨어지는데 지금까진 그걸 자리를
+            발견한 순간에야 알았다 → 미리 확인해 기록에 남긴다 (12/23). CGV로 요청을 보내지 않고 창 저장소만 읽는다."""
+            if not DIRECT_HOLD or hold_said[0] is True:
+                return
+            if not CUST[0] and time.time() - hold_said[1] > 30:
+                hold_said[1] = time.time()
+                try:
+                    CUST[0] = page.evaluate(CUST_JS) or None
+                except Exception:
+                    pass
+            if CUST[0]:
+                hold_said[0] = True
+                print(f"\n[{now()}] ⚡ 바로 잡기 준비됐어요 (회원 번호 확인)")
+            elif hold_said[0] is None and time.time() - hold_said[2] > 90:
+                hold_said[0] = False
+                print(f"\n[{now()}] ⚠ 바로 잡기 준비가 안 됐어요 (회원 번호를 아직 못 읽음). "
+                      f"이대로면 자리를 봐도 화면 방식으로 느리게 잡아요. 화면을 새로 열 때마다 다시 찾아봐요.")
+
         def count_req(r):
             try:
                 u = r.url
@@ -2741,6 +2773,7 @@ def main(chosen=None, jobs=None):
                 if time.time() - page_opened_at > RELOAD_PAGE_EVERY_MIN * 60:
                     back_to_watch()
                 report_req()
+                hold_ready()
                 if in_rest():
                     # 쉬는 시간: 상영표·좌석을 묻지 않는다. 위의 20분마다 화면 새로 열기만 남겨 로그인이 풀리는 걸 막는다.
                     if not resting[0]:
@@ -2922,7 +2955,10 @@ def main(chosen=None, jobs=None):
                                  f"조건에 맞는 자리 찾는 중...")
                     summary = []
                     visits[d] = visits.get(d, 0) + 1
-                    for x in sorted(shows, key=lambda s: s["scnsrtTm"]):
+                    t_data = time.time()                     # 이 날짜 상영표를 받은 때
+                    seen_d = st.setdefault("seen_d", {})     # 날짜 → 직전에 상영표를 받은 때 (발견이 얼마나 늦을 수 있었는지 기록용)
+                    t_prev_d, seen_d[d] = seen_d.get(d), t_data
+                    for x in show_order(shows, known, d):
                         hhmm = x["scnsrtTm"][:4]
                         tier = time_tier(hhmm)
                         if tier is None or too_soon(d, hhmm) or night_skipped(hhmm):
@@ -2950,8 +2986,14 @@ def main(chosen=None, jobs=None):
                             if go:
                                 st["held_fetch_t"] = time.time()
                                 recheck.add(key)
-                        if (key in known and fr == known[key] and key not in recheck
-                                and visits[d] % FULL_RECHECK_EVERY != 0):
+                        same = (key in known and fr == known[key] and key not in recheck
+                                and visits[d] % FULL_RECHECK_EVERY != 0)
+                        if fresh_t and not same:
+                            # 12/23: 이번 차례에 이미 잡을 자리를 찾았으면 다른 회차 좌석표(하나에 0.1~0.2초)는 받지 않고
+                            # 바로 잡으러 간다. 이 회차는 다음 차례에 본다. (12/7~18 놓친 5번 모두 발견 뒤 1.9~4.8초 안에 남이 잡음)
+                            recheck.add(key)
+                            continue
+                        if same:
                             if key in seat_cache:
                                 candidates.append(seat_cache[key])
                             continue
@@ -3066,8 +3108,11 @@ def main(chosen=None, jobs=None):
                               f"{', '.join(seat_name(s) for s in pick)}")
                         seat_cache[key] = (prio, x, pick, sig, seats)
                         candidates.append(seat_cache[key])
-                        if tried.get(sig, 0) < MAX_TRIES:
-                            fresh_t = fresh_t or time.time()
+                        if tried.get(sig, 0) < MAX_TRIES and not fresh_t:
+                            fresh_t = time.time()
+                            FOUND_NOTE[0] = ((f"이 날짜 직전 조회 {t_data - t_prev_d:.1f}초 전, " if t_prev_d else "")
+                                             + f"상영표→발견 {fresh_t - t_data:.2f}")
+                    summary.sort()         # 볼 순서를 바꿔도 상태 줄은 시작 시각 순
                     last_summary[d] = f"{d[6:]}일 " + (" ".join(summary) or "대상 회차 없음")
                     if fresh_t:
                         # 새로 찾은 자리가 있으면 남은 날짜를 다 돌기 전에 바로 예매한다.
