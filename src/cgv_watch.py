@@ -178,6 +178,38 @@ def near_order(rot, near):
     return out
 
 
+FAVOR_FIRST = True     # 12/23 깅이 "왜 다 놓치냐": 전날·당일 날짜를 '더 자주 본다'(12/21 결정)고 해 놓고 날짜가 둘뿐이면 순서가
+                       # [24, 25] 그대로라 똑같이 2초마다 보고 있었다. 이제 가까운 날짜 중 가장 이른 날짜를 한 바퀴에 한 번 더 본다
+                       # (요청 간격은 그대로). 2날짜면 그 날짜는 1초·2초 번갈아(평균 1.5초), 다른 날짜는 3초마다.
+                       # 12/23 원하는 자리(F~I열 16~29)가 4번 나왔는데 전부 24일이었고 4번 다 조회 사이에 남이 잡았다. 배포판에서는 끔.
+
+
+def favor_on():
+    if not FAVOR_FIRST:
+        return False
+    try:
+        import tg_send
+        return not tg_send.is_share()
+    except Exception:
+        return True
+
+
+def favor_order(rot, near, past=()):
+    """전날·당일 날짜(near) 가운데 가장 이른 날짜를 한 바퀴에 한 번 더 끼운다: [24, 25] → [24, 25, 24], [24, 25, 26] → [24, 25, 24, 26].
+    near_order가 이미 어떤 날짜를 더 자주 보게 짠 순서(같은 날짜가 두 번 이상), 가까운 날짜가 없을 때, 날짜가 하나뿐일 때,
+    새로고침용 날짜가 섞였을 때, 극장이 여럿일 때는 받은 순서 그대로."""
+    real = [x for x in rot if not x[2]]
+    days = [x[1] for x in real]
+    cand = [x for x in real if x[1] in near and x[1] not in past]
+    if (not favor_on() or not cand or len(real) != len(rot) or len(days) < 2 or len(set(days)) != len(days)
+            or len({id(x[0]) for x in real}) != 1):
+        return rot
+    fav = min(cand, key=lambda x: x[1])
+    others = [x for x in real if x is not fav]
+    half = (len(others) + 1) // 2
+    return [fav] + others[:half] + [fav] + others[half:]
+
+
 HELD_FETCH_GAP = 5     # '숨은 잡기'를 알아채 좌석표를 다시 받는 건 이 초에 한 번까지만 (요청이 확 늘지 않게)
 HELD_FORMS = ("frtmp-fr-mv", "frtmp-fr", "mv")   # 결제 중 좌석 수를 구하는 식 후보 (앞의 것부터 믿어 본다)
 
@@ -214,6 +246,12 @@ def held_form(st):
         if total >= 5 and nz >= 2 and n >= total * 0.8:
             return f
     return None
+
+
+def held_offset(st, f):
+    """식 f의 값에서 빼면 '결제 중 좌석 수'가 되는 수 (지금까지 가장 자주 본 차이). 모르면 0."""
+    offs = st.get("held_off", {}).get(f) or {}
+    return max(offs.items(), key=lambda kv: kv[1][0])[0] if offs else 0
 
 
 def held_check(st, guess, n04, label):
@@ -385,7 +423,10 @@ async ({site, d, scns, seq}) => {
   keep.delete(k);
   keep.set(k, text);
   if (keep.size > 12) keep.delete(keep.keys().next().value);
-  return j.data.items[0].seats.map(x => ({
+  // 12/23: 좌석 600여 개를 객체로 돌려주면 Playwright가 값 하나하나를 포장해 옮기느라 0.07~0.2초가 더 걸렸다
+  // (실제 크롬으로 잼: 같은 응답에 객체 91ms·느릴 땐 205ms, 글 22ms). 자리를 본 뒤 잡기 요청 직전 단계라 글(JSON)로 돌려주고
+  // 파이썬에서 푼다. 값이 없는 칸은 예전처럼 None이 되게 null로 채운다.
+  return JSON.stringify(j.data.items[0].seats.map(x => ({
     sb: x.sbordNo, area: x.seatAreaNo, zone: x.szoneNo, no_s: String(x.seatNo),
     row: x.seatRowNm, no: +x.seatNo, loc: x.seatLocNo,
     kind: x.stkndCd, stus: x.seatStusCd, sale: x.seatSaleYn, stnm: x.seatStusNm,
@@ -393,7 +434,7 @@ async ({site, d, scns, seq}) => {
     // 12/21: 결제 중(04) 자리에 임시 예매 번호 같은 게 딸려 오는지 알아 두려고 (확인용 기록에만 씀)
     raw4: x.seatStusCd === '04' ? {atkt: x.movAtktNo, sal: x.salNo, resv: x.resvSchdNo, ord: x.ordNo, trmn: x.trmnNo} : undefined,
     wheel: x.seatSalfrmCd === '04' || /장애|휠체어/.test(String(x.stkndNm) + String(x.seatSalfrmNm || ''))
-  }));
+  })), (k, v) => v === undefined ? null : v);
 }
 """
 
@@ -669,7 +710,8 @@ def beep(times=3):
 def note(text):
     """안내성 알림: 텔레그램으로 보내지 않고 실행기록에만 남긴다.
     텔레그램은 빈자리 발견(+그 자리 결제용 QR·결제 직전 안내)과 예매·새 회차 오픈 때만 (사용자 요청, 2026-12-01).
-    놓쳤어요·예매 시도 실패도 텔레그램으로 보냄 (사용자 요청, 2026-12-09)."""
+    놓쳤어요·예매 시도 실패도 텔레그램으로 보냄 (사용자 요청, 2026-12-09).
+    원하는 연석이 나왔는데 빈 모습을 보기 전에 남이 잡아 결제 중인 것도 텔레그램으로 보냄 (사용자 요청, 2026-12-23)."""
     print(f"\n[{now()}] (텔레그램 대신 기록) {text}")
     return False
 
@@ -2600,6 +2642,12 @@ def main(chosen=None, jobs=None):
         burst_box, burst_done, burst_n = {}, [0.0], [0]   # 한꺼번에 받아 둔 상영표 (극장, 날짜) → (시각, 응답) / 마지막으로 한 때 / 횟수
         sweep_secs = []                 # 5분 넘겨 풀린 자리를 발견한 시각의 초 (확인용, 매분 풀리는 초가 맞는지)
         life_n = []                     # 풀린 좌석이 다시 잡히기까지 걸린 초 (확인용, 한 시간마다 요약)
+        lat = {"상영표": [], "좌석표": []}   # CGV 답을 받는 데 걸린 초 (확인용, 한 시간마다 요약. 자리를 얼마나 늦게 보는지 알려고)
+        gaps = {}                       # 날짜 → 같은 날짜를 다시 본 간격(초)들 (확인용)
+
+        def pct(v, q):
+            v = sorted(v)
+            return v[min(len(v) - 1, int(len(v) * q))]
 
         hold_said = [None, 0.0, time.time()]    # 바로 잡기 준비 상태를 적었는지 / 마지막으로 찾아본 때 / 시작한 때
 
@@ -2661,6 +2709,17 @@ def main(chosen=None, jobs=None):
                 print(f"[{now()}] (확인용) 풀린 좌석이 다시 잡히기까지 {len(life_n)}건: 5초 안 {b[0]}, 5~10초 {b[1]}, "
                       f"10~30초 {b[2]}, 30초~2분 {b[3]}, 2분 넘게 {b[4]} (좌석을 다시 보는 간격만큼 오차 있음)")
                 life_n.clear()
+            if lat["상영표"]:
+                print(f"[{now()}] (확인용) CGV 답 걸린 시간: " + " / ".join(
+                    f"{k} 중간 {pct(v, 0.5):.2f}초·느린 5% {pct(v, 0.95):.2f}초·가장 느림 {max(v):.2f}초 ({len(v)}번)"
+                    for k, v in lat.items() if v))
+                for v in lat.values():
+                    v.clear()
+            if gaps:
+                print(f"[{now()}] (확인용) 같은 날짜를 다시 본 간격: " + " / ".join(
+                    f"{int(k[6:])}일 평균 {sum(v) / len(v):.2f}초·긴 5% {pct(v, 0.95):.2f}초·가장 김 {max(v):.1f}초"
+                    for k, v in sorted(gaps.items()) if v))
+                gaps.clear()
 
         try:
             page.context.on("request", count_req)
@@ -2686,8 +2745,10 @@ def main(chosen=None, jobs=None):
                                 f"&siteNo={th['site_no']}&scnYmd={x}&rtctlScopCd=08")
             box_key = (th["site_no"], d)
             r = None
+            from_box = False
             if box_key in burst_box and time.time() - burst_box[box_key][0] < 1.5:
                 r = burst_box.pop(box_key)[1]          # 방금 한꺼번에 받아 둔 것 (요청 없음)
+                from_box = True
             slow = time.time() < slow_until[0]
             gap = max(POLL_SEC, SLOW_POLL_SEC) if slow else POLL_SEC
             if r is None and not slow:
@@ -2737,6 +2798,8 @@ def main(chosen=None, jobs=None):
             if r["status"] == 403 and is_block_text(r["text"]):
                 raise Blocked("HTTP 403 이용 제한 화면")
             took = time.time() - t_ask
+            if r.get("status") == 200 and not from_box:
+                lat["상영표"].append(took)
             if r.get("status") == 0 or r.get("status", 0) >= 500:
                 why = f"HTTP {r['status']}" if r.get("status") else str(r.get("text"))[:80]
                 raise ServerSlow(f"{why}, {took:.1f}초 걸림")
@@ -2829,7 +2892,7 @@ def main(chosen=None, jobs=None):
                 if resting[0]:
                     resting[0] = False
                     for s_ in states:              # 쉬는 동안 바뀐 좌석을 '방금 풀림'으로 잘못 재지 않게
-                        for k_ in ("prog", "gone", "free", "known", "cache"):   # 좌석도 처음부터 다시 받는다 (2시간 전 좌석으로 예매 시도하지 않게)
+                        for k_ in ("prog", "gone", "free", "known", "cache", "seen_d"):   # 좌석도 처음부터 다시 받는다 (2시간 전 좌석으로 예매 시도하지 않게)
                             s_.get(k_, {}).clear()
                     print(f"\n[{now()}] ⏰ 쉬는 시간이 끝나서 다시 감시해요.")
                     back_to_watch()
@@ -2898,7 +2961,23 @@ def main(chosen=None, jobs=None):
                     if near:
                         print(f"\n[{now()}] 📅 상영일이 가까운 {', '.join(str(int(x[6:])) + '일' for x in near)}을(를) "
                               f"다른 날짜 사이사이에 끼워 더 자주 봐요 (요청 수는 그대로)")
-                rot_q, qi = list(focus_order(near_order(rot_now, near), hot_dates)), 0
+                rot_near = near_order(rot_now, near)
+                rot_fav = favor_order(rot_near, near, past)
+                every = {}            # 날짜 → '전체 다시 보기'를 몇 번 볼 때마다 할지 (없으면 FULL_RECHECK_EVERY)
+                if len(rot_fav) != len(rot_near):
+                    # 자주 보는 날짜라고 '전체 다시 보기'까지 잦아지지 않게 날짜마다 횟수를 맞춘다 (좌석표 요청 수는 그대로: 날짜마다 약 1분에 한 번)
+                    occ = {}
+                    for x in rot_fav:
+                        occ[x[1]] = occ.get(x[1], 0) + 1
+                    # (+1: 매분 동시 보기 때 날짜마다 한 번씩 더 보는 몫. 가짜 CGV 1시간 시험에서 좌석표 요청이 예전보다 늘지 않게 맞춘 값)
+                    every = {k: max(5, round(FULL_RECHECK_EVERY * v * len(occ) / len(rot_fav)) + 1) for k, v in occ.items()}
+                    fav_d = rot_fav[0][1]
+                    if st.get("favor_said") != fav_d:
+                        st["favor_said"] = fav_d
+                        cyc_s = len(rot_fav) * POLL_SEC
+                        print(f"\n[{now()}] 📅 그중 가장 이른 {int(fav_d[6:])}일을 한 바퀴에 한 번 더 봐요 "
+                              f"({int(fav_d[6:])}일 평균 {cyc_s / 2:g}초·다른 날짜 {cyc_s:g}초마다, 요청 간격은 그대로)")
+                rot_q, qi = list(focus_order(rot_fav, hot_dates)), 0
                 while qi < len(rot_q):
                     _th, d, dummy = rot_q[qi]
                     qi += 1
@@ -3024,6 +3103,8 @@ def main(chosen=None, jobs=None):
                     t_data = time.time()                     # 이 날짜 상영표를 받은 때
                     seen_d = st.setdefault("seen_d", {})     # 날짜 → 직전에 상영표를 받은 때 (발견이 얼마나 늦을 수 있었는지 기록용)
                     t_prev_d, seen_d[d] = seen_d.get(d), t_data
+                    if t_prev_d and t_data - t_prev_d < 600:
+                        gaps.setdefault(d, []).append(t_data - t_prev_d)
                     for x in show_order(shows, known, d):
                         hhmm = x["scnsrtTm"][:4]
                         tier = time_tier(hhmm)
@@ -3055,8 +3136,14 @@ def main(chosen=None, jobs=None):
                             if go:
                                 st["held_fetch_t"] = time.time()
                                 recheck.add(key)
+                            elif f_ok:
+                                st.setdefault("held_wait", set()).add(key)    # 5초 제한에 걸린 건 버리지 않고 제한이 풀리면 본다
+                        elif (key in st.get("held_wait", ()) and time.time() - st.get("held_fetch_t", 0) >= HELD_FETCH_GAP):
+                            st["held_wait"].discard(key)
+                            st["held_fetch_t"] = time.time()
+                            recheck.add(key)
                         same = (key in known and fr == known[key] and key not in recheck
-                                and visits[d] % FULL_RECHECK_EVERY != 0)
+                                and visits[d] % every.get(d, FULL_RECHECK_EVERY) != 0)
                         if fresh_t and not same:
                             # 12/23: 이번 차례에 이미 잡을 자리를 찾았으면 다른 회차 좌석표(하나에 0.1~0.2초)는 받지 않고
                             # 바로 잡으러 간다. 이 회차는 다음 차례에 본다. (12/7~18 놓친 5번 모두 발견 뒤 1.9~4.8초 안에 남이 잡음)
@@ -3067,12 +3154,15 @@ def main(chosen=None, jobs=None):
                                 candidates.append(seat_cache[key])
                             continue
                         recheck.discard(key)
+                        st.get("held_wait", set()).discard(key)
                         fr_was = known.get(key)
                         known[key] = fr
                         seat_cache.pop(key, None)
                         try:
-                            seats = page.evaluate(SEAT_JS, {"site": site, "d": d,
-                                                            "scns": x["scnsNo"], "seq": x["scnSseq"]})
+                            t_sq = time.time()
+                            seats = json.loads(page.evaluate(SEAT_JS, {"site": site, "d": d,
+                                                                       "scns": x["scnsNo"], "seq": x["scnSseq"]}))
+                            lat["좌석표"].append(time.time() - t_sq)
                         except Exception:
                             # 좌석표를 못 받았으면 다음 차례에 꼭 다시 받는다. 예전엔 남은 수만 새 값으로 남아 '그대로'로 보고
                             # 최대 1~2분(FULL_RECHECK_EVERY) 동안 풀린 자리를 안 봤다 (12/23)
@@ -3092,7 +3182,7 @@ def main(chosen=None, jobs=None):
                             first_map = key not in free_seen
                             now04 = {sx["loc"] for sx in seats if sx.get("stus") == "04"}
                             raw_kind = "좌석표원문_결제중있음" if now04 else "좌석표원문"
-                            if raw_kind not in RAW_SAVED:
+                            if raw_kind not in RAW_SAVED and not pick:     # 잡을 자리가 있을 땐 원문 남기기(0.1초쯤)를 미룬다
                                 dump_raw(raw_kind, page.evaluate(
                                     "(k) => (window.__pdSeatRaw && window.__pdSeatRaw.get(k)) || ''",
                                     f"{d}_{x['scnsNo']}_{x['scnSseq']}"))
@@ -3111,13 +3201,24 @@ def main(chosen=None, jobs=None):
                                           + ", ".join(f"{k} {'있음(' + str(len(str(r4[k]))) + '자)' if r4.get(k) else '없음'}"
                                                       for k in ("sal", "resv", "ord", "trmn"))
                                           + (" (처음 받은 좌석표)" if first_map else " (방금 잡힘)"))
+                            missed = []
                             if not first_map:
+                                # 지난번 좌석표에선 팔린 자리였는데 지금은 남이 결제 중 = 빈 모습을 한 번도 못 보고 빼앗긴 자리 (휠체어석은 원래 안 봄)
                                 missed = [seat_name(sx) for sx in seats if sx["loc"] in now04 and sx["loc"] not in prog
-                                          and seat_name(sx) not in free_seen[key]]
+                                          and not is_wheel(sx) and seat_name(sx) not in free_seen[key]]
                                 if missed:
+                                    bits = []
+                                    if t_prev_d:
+                                        bits.append(f"이 날짜 직전 조회 {t_data - t_prev_d:.2f}초 전")
+                                    bits.append(f"남은 수 {fr_was}→{fr}")
+                                    if f_use and f_use in guess and f_use in g_prev:
+                                        off = held_offset(st, f_use)
+                                        bits.append(f"결제 중 수 {g_prev[f_use] - off}→{guess[f_use] - off}")
+                                    bits.append(f"상영표 받고 {t_seat - t_data:.2f}초 뒤 좌석표")
                                     print(f"[{now()}] (확인용) 빈 모습을 못 보고 잡힌 자리 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}: "
                                           + ", ".join(sorted(missed, key=seat_sort))
-                                          + (" ← 원하는 구역" if any(in_zone(nm) for nm in missed) else ""))
+                                          + (" ← 원하는 구역" if any(in_zone(nm) for nm in missed) else "")
+                                          + f" ({', '.join(bits)})")
                             for loc in now04:
                                 prog.setdefault(loc, (t_seat, not first_map))
                             win = None if pick else hold_window(seats, prog, SEATS_N, t_seat)
@@ -3125,7 +3226,14 @@ def main(chosen=None, jobs=None):
                                 if key not in hot or hot[key][2] != win[2]:
                                     f_t = lambda v: datetime.datetime.fromtimestamp(v).strftime("%H:%M:%S")   # noqa: E731
                                     print(f"\n[{now()}] ⏳ 원하는 자리 {', '.join(win[2])}이(가) 결제 중이에요 ({int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}) "
-                                          f"→ 풀릴 수 있는 {f_t(max(win[0], t_seat))}~{f_t(win[1])}에 {int(d[6:])}일을 2초마다 봐요")
+                                          f"→ 풀릴 수 있는 {f_t(max(win[0], t_seat))}~{f_t(win[1])}에 다시 풀리는지 지켜봐요")
+                                    just = [nm for nm in win[2] if nm in missed] if not first_map else []
+                                    if len(just) >= SEATS_N and st.get("miss_said", {}).get(key) != tuple(just):
+                                        # 깅이 12/23 "왜 알림조차 안왔어": 원하는 자리가 나왔는데 빈 모습을 보기 전에 남이 잡은 것도 알린다
+                                        st.setdefault("miss_said", {})[key] = tuple(just)
+                                        telegram(f"👀 원하는 자리가 나왔는데 이미 다른 사람이 결제 중이에요: {th['name']} {int(d[6:])}일 "
+                                                 f"{hhmm[:2]}:{hhmm[2:]} {', '.join(just)}\n결제를 안 하면 "
+                                                 f"{f_t(max(win[0], t_seat))[:5]}~{f_t(win[1])[:5]}쯤 다시 풀릴 수 있어요. 그때 나오면 바로 잡을게요.")
                                 hot[key] = win
                             else:
                                 hot.pop(key, None)
