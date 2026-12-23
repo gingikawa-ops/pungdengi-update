@@ -1157,6 +1157,9 @@ def auto_login(page, wait_min=15):
 # 2026-12-24 06:10:23 24일 16:15 I24·I25: 발견 0.03초 만에 잡기 요청을 보냈는데 CGV가 "정상적인 비회원 로그인 정보가
 # 아닙니다"(-401)로 거절해서 놓쳤다. 로그인 쿠키는 남아 있어서 프로그램은 로그인된 줄 알았다(쿠키가 있는지만 봤음).
 # → 회원번호를 안 보내도 로그인만으로 내 정보를 주는 주소에 물어서 진짜로 통하는지 확인한다.
+# 07:39 새로 로그인해 보니 로그인 표(accessToken)가 30분짜리였다. CGV 화면은 요청이 401/-1001로 거절되면 새 표를 받아
+# 한 번 더 보내는데(화면 프로그램 2036-….js), 우리가 바로 보내는 요청은 그러지 않아 30분 뒤부터는 늘 거절됐다.
+# → 표가 끝나자마자 CGV 화면의 요청 함수로 물어서, 화면과 같은 방식으로 새 표를 받아 둔다.
 SITE_REQ_JS = """
   // CGV 화면이 쓰는 요청 함수 (화면이 스스로 로그인을 이어 가는 일이 있으면 이 함수 안에서 한다)
   const siteMod = (...words) => {
@@ -1192,7 +1195,7 @@ async () => {""" + SITE_REQ_JS + """
       const d = j && j.data;
       return {status: r.status, code: j ? j.statusCode : null, msg: String((j && j.statusMessage) || '').slice(0, 80),
               ok: r.status === 200 && !!j && j.statusCode === 0 && !!d && typeof d === 'object' && Object.keys(d).length > 0};
-    } catch (e) { return {status: 0, code: null, msg: String(e).slice(0, 80), ok: false}; }
+    } catch (e) { return {status: (e && e.status) || 0, code: null, msg: String(e).slice(0, 80), ok: false}; }
   };
   const opt = () => ({cache: 'no-store', credentials: 'include', signal: AbortSignal.timeout(8000)});
   const out = {raw: await read(fetch('/api/v1/common' + path, opt())), site: null, exp: null, iat: null};
@@ -1218,6 +1221,7 @@ async () => {""" + SITE_REQ_JS + """
 LOGIN_OK_ONCE = [False]      # 이번 실행에서 로그인 확인이 한 번이라도 '통함'으로 나왔는지 (그 뒤에만 '안 통함'을 믿는다)
 LOGIN_BAD = [False]          # 잡기 요청이 로그인 때문에 거절됨
 LOGIN_SAID = [None]
+LOGIN_EXP = [0.0]            # 로그인 표가 끝나는 때 (모르면 0)
 
 
 def login_check(page):
@@ -1231,6 +1235,10 @@ def login_check(page):
     if not isinstance(r, dict):
         return None
     raw, site = r["raw"], r.get("site")
+    try:
+        LOGIN_EXP[0] = float(r.get("exp") or 0)
+    except (TypeError, ValueError):
+        LOGIN_EXP[0] = 0.0
 
     def hm(t):
         try:
@@ -2284,8 +2292,8 @@ async (body) => {""" + SITE_REQ_JS + """
     const r = await f('https://api.cgv.co.kr/cnm/seatTemp/seatTempPrmp', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
     return {status: r.status, text: await r.text(), ms: Math.round(performance.now() - t0)};
-  } catch (e) {
-    return {status: 0, text: String(e), ms: Math.round(performance.now() - t0)};
+  } catch (e) {        // 화면 함수는 거절(422 등)을 오류로 던진다
+    return {status: (e && e.status) || 0, text: String(e), ms: Math.round(performance.now() - t0)};
   }
 }
 """
@@ -2470,7 +2478,7 @@ def direct_hold(page, show, seats):
             again = page.evaluate(HOLD_SITE_JS, body)
             if again:
                 res = again
-                LOGIN_BAD[0] = login_refused(again) or again.get("status") != 200
+                LOGIN_BAD[0] = again.get("status") != 200      # 자리가 이미 나간 것일 수도 있어 다시 로그인하기 전에 login_check로 확인
         data = (json.loads(res["text"]).get("data") or {}) if res.get("status") == 200 else {}
     except Exception as e:
         print(f"[{now()}] ⚡ (바로 잡기) {names} → 요청 실패 ({str(e)[:80]}) → 화면으로 해요")
@@ -3264,6 +3272,7 @@ def main(chosen=None, jobs=None):
         relogin = ReLogin(page)
         login_next = [time.time() + LOGIN_CHECK_SEC]
         login_no = [0]
+        login_exp_done = [0.0]
 
         def watch_login():
             """로그인이 통하는지 LOGIN_CHECK_SEC마다 확인하고, 안 통하면 감시를 이어 가면서 새 탭에서 다시 로그인하게 한다."""
@@ -3282,9 +3291,15 @@ def main(chosen=None, jobs=None):
                 return
             if relogin.on or in_rest():             # 쉬는 시간엔 묻지 않고, 끝나면 바로 확인
                 return
+            ended = 0 < LOGIN_EXP[0] <= time.time() and login_exp_done[0] != LOGIN_EXP[0]    # 로그인 표가 막 끝남
             if LOGIN_BAD[0]:
-                relogin.begin("잡기 요청이 로그인 때문에 거절됨")
-            elif time.time() >= login_next[0]:
+                LOGIN_BAD[0] = False
+                if login_check(page) is not True:
+                    relogin.begin("잡기 요청이 로그인 때문에 거절됨")
+                login_next[0] = time.time() + LOGIN_CHECK_SEC
+            elif ended or time.time() >= login_next[0]:
+                if ended:
+                    login_exp_done[0] = LOGIN_EXP[0]
                 login_next[0] = time.time() + LOGIN_CHECK_SEC
                 if login_check(page) is False:
                     login_no[0] += 1
@@ -3293,6 +3308,12 @@ def main(chosen=None, jobs=None):
                         relogin.begin("CGV가 내 로그인을 모른다고 답함")
                 else:
                     login_no[0] = 0
+                    if 0 < LOGIN_EXP[0] <= time.time():      # PC 시계가 조금 빨라 CGV에선 아직 안 끝났을 때
+                        login_next[0] = time.time() + 5
+            if not relogin.on and LOGIN["id"] and LOGIN["pw"] and not has_login_cookie(page):
+                # 새 로그인 표를 못 받으면 CGV 화면이 쿠키를 지우고 로그인 화면으로 보낸다 → 감시는 이어 가고 새 탭에서 로그인
+                relogin.begin("로그인이 끝났고 CGV가 이어 주지 않음")
+                back_to_watch()
 
         def back_to_watch():
             nonlocal page_opened_at
