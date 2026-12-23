@@ -82,6 +82,7 @@ QR_RESEND_MIN = 3                # QR을 보낸 뒤 결제를 기다리는 시�
 MAX_BOOKINGS = 1                 # 결제 완료 1건이면 끝 (0 = 끝없이 계속)
 POLL_SEC = 1.0                   # 날짜 하나 새로고침 간격(초)
 SLOW_POLL_SEC = 1.0              # 오류가 잦을 때 잠시 쓰는 간격
+API_RETRY_SEC = 600              # 직접 묻기가 3번 연달아 안 돼 날짜 누르기로 바꿨으면 이 시간(초) 뒤 직접 묻기를 다시 해 봄 (누르기는 요청이 2배)
 SLOW_AFTER_ERRORS, SLOW_WINDOW_SEC, SLOW_FOR_SEC = 3, 300, 600   # 5분 안에 오류 3번 → 10분 동안 천천히
 RELOAD_WHEN_CLOSED_SEC = 30      # 날짜가 아직 안 열렸을 때 화면을 새로 여는 간격(초)
 CLOSED_CHECK_SEC = 5             # 12/14 가원 님: 안 열린 날짜는 감시 차례를 쓰지 않고 건너뛰고,
@@ -374,7 +375,8 @@ CINEMA_URL = BASE + "/cnm/movieBook/cinema"
 
 SEAT_JS = """
 async ({site, d, scns, seq}) => {
-  const r = await fetch(`/api/v1/booking/searchIfSeatData?coCd=A420&siteNo=${site}&scnYmd=${d}&scnsNo=${scns}&scnSseq=${seq}`, {credentials: 'include'});
+  const r = await fetch(`/api/v1/booking/searchIfSeatData?coCd=A420&siteNo=${site}&scnYmd=${d}&scnsNo=${scns}&scnSseq=${seq}`,
+                        {credentials: 'include', signal: AbortSignal.timeout(8000)});
   const text = await r.text();
   const j = JSON.parse(text);
   // 바로 잡기용: 이 회차의 마지막 좌석 응답 원문을 창 안에 둔다 (잡은 뒤 화면을 이어 갈 때만 꺼내 씀, 최근 12개)
@@ -759,6 +761,13 @@ def too_soon(d, hhmm):
     return start - datetime.datetime.now() < datetime.timedelta(minutes=NO_CANCEL_MIN)
 
 
+def date_over(d, slots):
+    """그 날짜에서 본 예매 대상 회차(시작 시각 slots)가 전부 끝났으면(시작 30분 전부터는 예매 안 함) True. 본 회차가 없으면 날짜가 지났는지만 본다."""
+    if too_soon(d, "2959"):          # 날짜 자체가 지났으면 (다음 날 새벽 5시 반 뒤) 본 회차가 없어도 끝
+        return True
+    return bool(slots) and all(too_soon(d, h) for h in slots)
+
+
 def is_wheel(s):
     return bool(s.get("wheel"))
 
@@ -883,6 +892,12 @@ class SeatTaken(Exception):
     pass
 
 
+class ServerSlow(Exception):
+    """CGV 서버가 답을 못 주거나(HTTP 5xx) 너무 늦음. '직접 묻기'가 안 되는 게 아니라서 방식은 바꾸지 않는다
+    (2026-12-22 12:00·16:00 정각에 실제로 1분쯤 느려짐, 504 한 번)"""
+    pass
+
+
 class Blocked(Exception):
     """CGV가 '비정상적으로 접속해 이용이 제한됐어요' 화면으로 막음 (2026-12-17 처음 겪음)"""
     pass
@@ -998,7 +1013,7 @@ def ensure_login(page):
 API_BURST_JS = """
 async (urls) => Promise.all(urls.map(async (u) => {
   try {
-    const r = await fetch(u, {credentials: 'include'});
+    const r = await fetch(u, {credentials: 'include', signal: AbortSignal.timeout(8000)});
     const h = {};
     for (const k of ['cf-cache-status', 'age', 'cache-control', 'x-cache', 'x-nextjs-cache', 'etag', 'last-modified']) {
       const v = r.headers.get(k);
@@ -1013,13 +1028,17 @@ async (urls) => Promise.all(urls.map(async (u) => {
 
 API_STATUS_JS = """
 async (url) => {
-  const r = await fetch(url, {credentials: 'include'});
-  const h = {};
-  for (const k of ['cf-cache-status', 'age', 'cache-control', 'x-cache', 'x-nextjs-cache', 'etag', 'last-modified', 'date']) {
-    const v = r.headers.get(k);
-    if (v) h[k] = v;
+  try {
+    const r = await fetch(url, {credentials: 'include', signal: AbortSignal.timeout(8000)});
+    const h = {};
+    for (const k of ['cf-cache-status', 'age', 'cache-control', 'x-cache', 'x-nextjs-cache', 'etag', 'last-modified', 'date']) {
+      const v = r.headers.get(k);
+      if (v) h[k] = v;
+    }
+    return {status: r.status, text: await r.text(), headers: h};
+  } catch (e) {
+    return {status: 0, text: String(e), headers: {}};     // 8초 넘게 답이 없거나 인터넷이 끊김
   }
-  return {status: r.status, text: await r.text(), headers: h};
 }
 """
 
@@ -2662,6 +2681,7 @@ def main(chosen=None, jobs=None):
         def paced_api(page, th, d):
             """날짜 버튼이 아직 없는(안 열린) 날짜의 상영표를 화면을 거치지 않고 직접 물어봅니다 (12/18 깅이).
             날짜 버튼 누르기와 같은 간격(POLL_SEC)을 지켜요. 주소는 설정 화면(cgv_gui)이 상영표를 받을 때 쓰는 것과 같아요."""
+            t_ask = time.time()
             url_of = lambda x: ("/api/v1/booking/searchMovScnInfo?coCd=A420"                     # noqa: E731
                                 f"&siteNo={th['site_no']}&scnYmd={x}&rtctlScopCd=08")
             box_key = (th["site_no"], d)
@@ -2674,13 +2694,13 @@ def main(chosen=None, jobs=None):
                 # 매분 자리가 한꺼번에 풀리는 초가 다가왔으면 그때까지 기다렸다가 열린 날짜를 한꺼번에 묻는다.
                 t_next = max(time.time(), last_click[0] + gap)
                 tgt = burst_target(t_next, burst_done[0])
-                ds = [x for x in DATES if x in st.get("btn", ())]
+                ds = [x for x in DATES if x in st.get("btn", ()) and x not in st.get("past", ())]
                 if tgt is not None and d in ds and len(ds) > 1 and not burst_off[0]:
                     try:
                         if tgt > time.time():
                             page.wait_for_timeout(int((tgt - time.time()) * 1000))
                         burst_done[0] = tgt
-                        t_b = time.time()
+                        t_b = t_ask = time.time()
                         res = page.evaluate(API_BURST_JS, [url_of(x) for x in ds])
                         # 물은 날짜 수만큼 쉰다: 다음 요청은 (날짜 수 × 간격) 뒤 → 1분 요청 수는 그대로
                         last_click[0] = t_b + (len(ds) - 1) * gap
@@ -2696,8 +2716,6 @@ def main(chosen=None, jobs=None):
                             print(f"\n[{now()}] ⚡ 매분 {int(BURST_AT_SEC)}초쯤(결제 안 한 자리가 한꺼번에 풀리는 때)에는 "
                                   f"{len(ds)}날짜를 동시에 봐요 → 그 뒤 {len(ds) - 1}초는 쉬어서 요청 수는 그대로예요")
                         r = res[ds.index(d)]
-                        if r.get("status") == 0:
-                            raise RuntimeError(f"한꺼번에 묻기 실패: {str(r.get('text'))[:100]}")
                     except Blocked:
                         raise
                     except Exception as e:
@@ -2714,10 +2732,17 @@ def main(chosen=None, jobs=None):
                 wait = gap - (time.time() - last_click[0])
                 if wait > 0:
                     page.wait_for_timeout(int(wait * 1000))
-                last_click[0] = time.time()
+                last_click[0] = t_ask = time.time()
                 r = page.evaluate(API_STATUS_JS, url_of(d))
             if r["status"] == 403 and is_block_text(r["text"]):
                 raise Blocked("HTTP 403 이용 제한 화면")
+            took = time.time() - t_ask
+            if r.get("status") == 0 or r.get("status", 0) >= 500:
+                why = f"HTTP {r['status']}" if r.get("status") else str(r.get("text"))[:80]
+                raise ServerSlow(f"{why}, {took:.1f}초 걸림")
+            if took >= 3 and time.time() - slow_said[0] > 60:
+                slow_said[0] = time.time()
+                print(f"\n[{now()}] 🐢 CGV 답이 느려요: {d[6:]}일 상영표 {took:.1f}초 (그동안은 자리를 늦게 볼 수 있어요)")
             if r.get("status") == 200:
                 dump_raw("상영표원문", r.get("text"))
             # 12/21: 상영표가 중간(Cloudflare·CGV 서버)에 몇 초씩 저장돼 나오는지 알아 두려고 응답 머리말을 남긴다 (요청 추가 없음).
@@ -2738,6 +2763,25 @@ def main(chosen=None, jobs=None):
                 body = re.sub(r"\s+", " ", r["text"])[:160]
                 raise RuntimeError(f"상영표 대신 다른 응답이 왔어요 (HTTP {r['status']}): {body!r}") from None
 
+        slow_said = [0.0]              # '답이 느려요'를 마지막으로 적은 때
+
+        def server_slow(st, d, e):
+            """CGV 서버가 답을 못 준 것: 같은 간격으로 계속 묻고, 방식(직접 묻기)은 그대로 둔다. 기록은 처음과 30번마다."""
+            n = st["srv_fail"] = st.get("srv_fail", 0) + 1
+            if n == 1 or n % 30 == 0:
+                print(f"\n[{now()}] 🐢 CGV 서버가 답을 못 줬어요 (연달아 {n}번): {d[6:]}일 {str(e)[:120]} → 계속 물어봐요")
+            if n % 30 == 0:
+                back_to_watch()        # 화면 쪽 문제일 수도 있어 가끔 새로 연다
+
+        def server_ok(st):
+            if st.get("srv_fail"):
+                print(f"\n[{now()}] ✅ CGV 서버가 다시 답해요 (못 받은 것 {st['srv_fail']}번)")
+                st["srv_fail"] = 0
+
+        def api_failed(st):
+            st["api_fail"] = st.get("api_fail", 0) + 1
+            st["api_fail_t"] = time.time()
+
         def back_to_watch():
             nonlocal page_opened_at
             if not open_cinema_page(page):
@@ -2748,7 +2792,7 @@ def main(chosen=None, jobs=None):
         while True:
             t0 = time.time()
             if all(s["over"] for s in states):
-                print(f"[{now()}] 모든 항목의 예매를 마쳐서 끝낼게요.")
+                print(f"[{now()}] 모든 항목이 끝나서 감시를 마칠게요.")
                 break
             turn = (turn + 1) % len(jobs)
             while states[turn]["over"]:
@@ -2833,7 +2877,21 @@ def main(chosen=None, jobs=None):
                 for (hd, _), (a, b, _n) in hot.items():
                     pa, pb = hot_dates.get(hd, (a, b))
                     hot_dates[hd] = (min(pa, a), max(pb, b))
-                rot_now = rotation_for(cycle, opened)
+                if st.get("api_fail", 0) >= 3 and time.time() - st.get("api_fail_t", 0) > API_RETRY_SEC:
+                    st["api_fail"] = 2          # 한 번 더 직접 물어본다 (되면 0, 안 되면 다시 누르기)
+                # 예매 대상 회차가 다 끝난 날짜는 더 묻지 않는다 → 남은 날짜를 그만큼 자주 본다 (요청 간격은 그대로)
+                past = st.setdefault("past", set())
+                for d in DATES:
+                    if d not in past and date_over(d, st.get("slots", {}).get(d)):
+                        past.add(d)
+                        last_summary[d] = f"{d[6:]}일 끝"
+                        print(f"\n[{now()}] 🌙 {int(d[6:])}일은 볼 회차가 다 지나서 이제 안 물어봐요"
+                              + ("" if set(DATES) <= past else " → 남은 날짜를 더 자주 봐요"))
+                if set(DATES) <= past:
+                    st["over"] = True
+                    note(f"🌙 {MOVIE_KEYWORD}: 고른 날짜의 회차가 다 지나서 감시를 마쳐요.")
+                    continue
+                rot_now = [x for x in rotation_for(cycle, opened) if x[2] or x[1] not in past]
                 near = near_dates(rot_now) if NEAR_DAYS >= 0 else []
                 if near != st.get("near_said"):
                     st["near_said"] = near
@@ -2875,7 +2933,7 @@ def main(chosen=None, jobs=None):
                         btn.add(d)
                     # 12/21 깅이: 열린 날짜도 날짜 버튼을 누르지 않고 직접 물어본다. 날짜를 누르면 CGV 화면이
                     # searchSscnsSchdExistList를 같이 보내 요청이 2배가 됐다(10분에 597+597). 간격은 그대로.
-                    # 직접 묻기가 3번 연달아 안 되면 이번 실행에선 예전처럼 날짜를 누른다.
+                    # 직접 묻기가 3번 연달아 안 되면 API_RETRY_SEC 동안은 예전처럼 날짜를 누른다.
                     ask = DIRECT_ASK and st.get("api_fail", 0) < 3
                     if d in btn and ask:
                         if not has_login_cookie(page):
@@ -2886,14 +2944,18 @@ def main(chosen=None, jobs=None):
                                                           and hall_match(SCREEN_KEYWORD, x.get("scnsNm")) for x in data):
                                 raise RuntimeError("전에 보이던 회차가 하나도 안 왔어요")   # 빈 답을 '회차 없음'으로 믿지 않게
                             st["api_fail"] = 0
+                            server_ok(st)
                         except Blocked:
                             raise
+                        except ServerSlow as e:
+                            server_slow(st, d, e)
+                            continue
                         except Exception as e:
                             if browser_gone(e):
                                 raise
-                            st["api_fail"] = st.get("api_fail", 0) + 1
+                            api_failed(st)
                             print(f"\n[{now()}] (직접 묻기) {d[6:]}일 상영표를 못 받았어요 {st['api_fail']}/3: {str(e)[:120]}"
-                                  + (" → 이번 실행에선 날짜를 눌러서 확인해요" if st["api_fail"] >= 3 else ""))
+                                  + (f" → {API_RETRY_SEC // 60}분 동안은 날짜를 눌러서 확인해요" if st["api_fail"] >= 3 else ""))
                             continue
                         if CUR["date"] == d:
                             CUR["date"] = "?"      # 화면의 이 날짜 상영표는 오래된 것 → 예매할 땐 날짜를 다시 눌러 새로 받게
@@ -2908,7 +2970,7 @@ def main(chosen=None, jobs=None):
                             last_summary[d] = f"{d[6:]}일 아직 안 열림"
                             continue
                     elif st.get("api_fail", 0) >= 3:
-                        # 직접 묻기가 연달아 안 되면 이번 실행에선 예전 방식(5초마다 날짜 목록 → 화면 새로 열기)으로
+                        # 직접 묻기가 연달아 안 되면 API_RETRY_SEC 동안은 예전 방식(5초마다 날짜 목록 → 화면 새로 열기)으로
                         closed.append(d)
                         last_summary[d] = f"{d[6:]}일 아직 안 열림"
                         continue
@@ -2916,14 +2978,18 @@ def main(chosen=None, jobs=None):
                         try:
                             data = paced_api(page, th, d)
                             st["api_fail"] = 0
+                            server_ok(st)
                         except Blocked:
                             raise
+                        except ServerSlow as e:
+                            server_slow(st, d, e)
+                            continue
                         except Exception as e:
                             if browser_gone(e):
                                 raise
-                            st["api_fail"] = st.get("api_fail", 0) + 1
+                            api_failed(st)
                             print(f"\n[{now()}] (직접 묻기) {d[6:]}일 상영표를 못 받았어요 {st['api_fail']}/3: {str(e)[:120]}"
-                                  + (" → 이번 실행에선 예전 방식으로 확인해요" if st["api_fail"] >= 3 else ""))
+                                  + (f" → {API_RETRY_SEC // 60}분 동안은 예전 방식으로 확인해요" if st["api_fail"] >= 3 else ""))
                             closed.append(d)
                             last_summary[d] = f"{d[6:]}일 아직 안 열림"
                             continue
@@ -2961,7 +3027,10 @@ def main(chosen=None, jobs=None):
                     for x in show_order(shows, known, d):
                         hhmm = x["scnsrtTm"][:4]
                         tier = time_tier(hhmm)
-                        if tier is None or too_soon(d, hhmm) or night_skipped(hhmm):
+                        if tier is None or night_skipped(hhmm):
+                            continue
+                        st.setdefault("slots", {}).setdefault(d, set()).add(hhmm)
+                        if too_soon(d, hhmm):
                             continue
                         key = (d, x["scnSseq"])
                         fr = int(x.get("frSeatCnt") or 0)
@@ -2998,10 +3067,21 @@ def main(chosen=None, jobs=None):
                                 candidates.append(seat_cache[key])
                             continue
                         recheck.discard(key)
+                        fr_was = known.get(key)
                         known[key] = fr
                         seat_cache.pop(key, None)
-                        seats = page.evaluate(SEAT_JS, {"site": site, "d": d,
-                                                        "scns": x["scnsNo"], "seq": x["scnSseq"]})
+                        try:
+                            seats = page.evaluate(SEAT_JS, {"site": site, "d": d,
+                                                            "scns": x["scnsNo"], "seq": x["scnSseq"]})
+                        except Exception:
+                            # 좌석표를 못 받았으면 다음 차례에 꼭 다시 받는다. 예전엔 남은 수만 새 값으로 남아 '그대로'로 보고
+                            # 최대 1~2분(FULL_RECHECK_EVERY) 동안 풀린 자리를 안 봤다 (12/23)
+                            recheck.add(key)
+                            if fr_was is None:
+                                known.pop(key, None)
+                            else:
+                                known[key] = fr_was
+                            raise
                         if not CENTER_INFO:
                             update_center_info(seats)
                         pick, ok = pick_seats(seats, SEATS_N)
@@ -3031,6 +3111,13 @@ def main(chosen=None, jobs=None):
                                           + ", ".join(f"{k} {'있음(' + str(len(str(r4[k]))) + '자)' if r4.get(k) else '없음'}"
                                                       for k in ("sal", "resv", "ord", "trmn"))
                                           + (" (처음 받은 좌석표)" if first_map else " (방금 잡힘)"))
+                            if not first_map:
+                                missed = [seat_name(sx) for sx in seats if sx["loc"] in now04 and sx["loc"] not in prog
+                                          and seat_name(sx) not in free_seen[key]]
+                                if missed:
+                                    print(f"[{now()}] (확인용) 빈 모습을 못 보고 잡힌 자리 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}: "
+                                          + ", ".join(sorted(missed, key=seat_sort))
+                                          + (" ← 원하는 구역" if any(in_zone(nm) for nm in missed) else ""))
                             for loc in now04:
                                 prog.setdefault(loc, (t_seat, not first_map))
                             win = None if pick else hold_window(seats, prog, SEATS_N, t_seat)
