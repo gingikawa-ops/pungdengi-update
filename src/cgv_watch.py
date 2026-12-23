@@ -91,6 +91,7 @@ FULL_RECHECK_EVERY = 30          # 날짜마다 이 횟수만큼 볼 때마다 �
 PRIO_DATES_N = 0                 # 12/10 가원 님: 모든 날짜를 똑같이 (0). 날짜가 많을 때 앞쪽 날짜 이만큼은 매번, 나머지는 두 번에 한 번씩 확인
                                  # (날짜 버튼 누르는 간격·횟수는 그대로라 요청 수는 같다. 0이면 모든 날짜를 똑같이)
                                  # 2026-12-09: 날짜 6개면 한 바퀴 4.5초 → 앞 2개는 3초마다, 나머지는 6초마다
+LOGIN_CHECK_SEC = 300            # 이 시간(초)마다 CGV가 지금 로그인을 받아 주는지 물어봄 (12/24 06:10: 쿠키는 있는데 로그인이 안 통해 I24·I25를 놓침)
 RELOAD_PAGE_EVERY_MIN = 20       # 이 시간(분)마다 극장별 예매 화면을 새로 열기
 SUBTITLE_FILTER = None           # None = 상관없음, "자막" 또는 "더빙"
 WHEEL_SALFRM = "04"              # 좌석 데이터에서 장애인석 판매형태 코드
@@ -1153,7 +1154,212 @@ def auto_login(page, wait_min=15):
     return False
 
 
+# 2026-12-24 06:10:23 24일 16:15 I24·I25: 발견 0.03초 만에 잡기 요청을 보냈는데 CGV가 "정상적인 비회원 로그인 정보가
+# 아닙니다"(-401)로 거절해서 놓쳤다. 로그인 쿠키는 남아 있어서 프로그램은 로그인된 줄 알았다(쿠키가 있는지만 봤음).
+# → 회원번호를 안 보내도 로그인만으로 내 정보를 주는 주소에 물어서 진짜로 통하는지 확인한다.
+SITE_REQ_JS = """
+  // CGV 화면이 쓰는 요청 함수 (화면이 스스로 로그인을 이어 가는 일이 있으면 이 함수 안에서 한다)
+  const siteMod = (...words) => {
+    try {
+      if (!window.__pdReq) {
+        const k = Object.keys(window).find(x => x.startsWith('webpackChunk'));
+        if (!k) return null;
+        window[k].push([['pd' + Date.now()], {}, r => { window.__pdReq = r; }]);
+      }
+      const req = window.__pdReq, memo = window.__pdIds || (window.__pdIds = {}), key = words.join('|');
+      if (memo[key] === undefined) memo[key] = Object.keys(req.m).find(i => {     // 처음 한 번만 찾는다
+        const t = Function.prototype.toString.call(req.m[i]);
+        return words.every(w => t.includes(w));
+      });
+      return memo[key] === undefined ? null : req(memo[key]);
+    } catch (e) { return null; }
+  };
+  const siteFetch = () => {
+    const m = siteMod('bffPrefix', '/api/v1/content', '/cnm/atkt');
+    return m ? Object.values(m).find(f => typeof f === 'function') || null : null;
+  };
+"""
+
+# 내 정보는 화면 밖으로 꺼내지 않는다 (통하는지, 언제까지인지만)
+LOGIN_CHECK_JS = """
+async () => {""" + SITE_REQ_JS + """
+  const path = '/bznsCom/user/searchUserInfo?coCd=A420';
+  const read = async (p) => {
+    try {
+      const r = await p, t = await r.text();
+      let j = null;
+      try { j = JSON.parse(t); } catch (e) {}
+      const d = j && j.data;
+      return {status: r.status, code: j ? j.statusCode : null, msg: String((j && j.statusMessage) || '').slice(0, 80),
+              ok: r.status === 200 && !!j && j.statusCode === 0 && !!d && typeof d === 'object' && Object.keys(d).length > 0};
+    } catch (e) { return {status: 0, code: null, msg: String(e).slice(0, 80), ok: false}; }
+  };
+  const opt = () => ({cache: 'no-store', credentials: 'include', signal: AbortSignal.timeout(8000)});
+  const out = {raw: await read(fetch('/api/v1/common' + path, opt())), site: null, exp: null, iat: null};
+  const f = siteFetch();
+  out.fn = !!f;
+  if (!out.raw.ok) {
+    if (f) {
+      out.site = await read(f('https://api.cgv.co.kr/com' + path, {cache: 'no-store'}));
+      out.raw = await read(fetch('/api/v1/common' + path, opt()));
+    }
+  }
+  try {
+    const m = siteMod('Token decode error');
+    for (const f of Object.values(m || {})) {
+      const v = typeof f === 'function' ? await f() : null;
+      if (v && v.exp) { out.exp = v.exp; out.iat = v.iat || null; break; }
+    }
+  } catch (e) {}
+  return out;
+}
+"""
+
+LOGIN_OK_ONCE = [False]      # 이번 실행에서 로그인 확인이 한 번이라도 '통함'으로 나왔는지 (그 뒤에만 '안 통함'을 믿는다)
+LOGIN_BAD = [False]          # 잡기 요청이 로그인 때문에 거절됨
+LOGIN_SAID = [None]
+
+
+def login_check(page):
+    """CGV가 지금 로그인을 받아 주는지: True 통함 / False 안 통함 / None 모름 (서버가 느리거나 답 모양이 다름)."""
+    try:
+        r = page.evaluate(LOGIN_CHECK_JS)
+    except Exception as e:
+        if browser_gone(e):
+            raise
+        r = {"raw": {"status": 0, "code": None, "msg": str(e)[:80], "ok": False}}
+    if not isinstance(r, dict):
+        return None
+    raw, site = r["raw"], r.get("site")
+
+    def hm(t):
+        try:
+            return f"{datetime.datetime.fromtimestamp(int(t)):%m/%d %H:%M}"
+        except Exception:
+            return "모름"
+    if raw["ok"]:
+        LOGIN_OK_ONCE[0], res = True, True
+    elif raw["status"] in (0, 403, 404, 429) or raw["status"] >= 500 or not LOGIN_OK_ONCE[0]:
+        res = None
+    else:
+        res = False
+    said = (res, r.get("exp"), raw["status"], raw["code"], bool(site), r.get("fn"))
+    if said != LOGIN_SAID[0]:              # 바뀐 때만 적는다
+        LOGIN_SAID[0] = said
+        print(f"\n[{now()}] (확인용) CGV 로그인 확인: {'통함' if res else '안 통함' if res is False else '모름'} "
+              f"(상태 {raw['status']}, 코드 {raw['code']}" + (f", {hide_private(raw['msg'])}" if raw["msg"] and not raw["ok"] else "")
+              + (f", CGV 화면 방식으로 물으면 상태 {site['status']}·코드 {site['code']}" if site else "")
+              + (f", 로그인 표 {hm(r.get('iat'))}~{hm(r['exp'])}" if r.get("exp") else "")
+              + ("" if r.get("fn") else ", CGV 화면 함수 못 찾음") + ")")
+    return res
+
+
+def drop_login(page):
+    """안 통하는 로그인 쿠키를 지워서 로그인 화면이 새로 뜨게 합니다."""
+    try:
+        page.context.clear_cookies(name="accessToken")
+    except Exception:          # 옛 Playwright엔 name이 없음 → CGV 화면이 로그아웃할 때와 같은 방식으로
+        try:
+            page.evaluate("() => { document.cookie = 'accessToken=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;'; }")
+        except Exception as e:
+            print(f"[{now()}] (확인용) 옛 로그인 지우기 실패: {str(e)[:100]}")
+
+
+class ReLogin:
+    """감시를 멈추지 않고 새 탭에서 다시 로그인하게 합니다. 상영표·좌석은 로그인 없이도 보이므로 그동안에도 자리 발견 알림은 간다.
+    아이디·비밀번호는 채워 두고, 보안문자는 사람이 넣는다."""
+
+    def __init__(self, page):
+        self.page, self.tab, self.next, self.on, self.tries = page, None, 0.0, False, 0
+
+    def begin(self, why):
+        if self.on:
+            return
+        self.on, self.next, self.tries = True, 0.0, 0
+        print(f"\n[{now()}] 🔐 CGV 로그인이 안 통해요 ({why}). 새 탭에 로그인 화면을 띄울게요. 감시는 계속해요.")
+        telegram("🔐 CGV 로그인이 안 통해서 지금은 자리가 나와도 못 잡아요.\n"
+                 "컴퓨터의 CGV 크롬 창에 로그인 화면을 띄워 뒀으니 보안문자만 넣고 [로그인]을 눌러 주세요.\n"
+                 "그때까지 감시는 계속하고, 자리가 나오면 여기로 알려드려요 (그땐 휴대폰 CGV 앱에서 직접 잡아 주세요).")
+        drop_login(self.page)
+
+    def _open(self):
+        self.tries += 1
+        self.tab = self.page.context.new_page()
+        safe_goto(self.tab, BASE + "/mem/login", timeout=15000)
+        self.tab.wait_for_selector("#loginInput1", timeout=8000)
+        self._fill()
+        st = self.tab.evaluate(LOGIN_STATE_JS)
+        if st["captcha"]:
+            self.tab.focus("#loginInput3")
+        elif LOGIN["id"] and LOGIN["pw"]:
+            self.tab.locator("button[type=submit]", has_text="로그인").first.click(timeout=3000)
+        self.tab.bring_to_front()
+        print(f"[{now()}] 🔐 새 탭에 로그인 화면을 띄웠어요. 보안문자만 넣고 [로그인]을 눌러 주세요.")
+
+    def _fill(self):
+        for box, v in (("#loginInput1", LOGIN["id"]), ("#loginInput2", LOGIN["pw"])):
+            if v and not self.tab.input_value(box, timeout=500):
+                self.tab.fill(box, v, timeout=500)
+
+    def close(self):
+        self.on = False
+        try:
+            if self.tab and not self.tab.is_closed():
+                self.tab.close()
+        except Exception:
+            pass
+        self.tab = None
+
+    def tick(self):
+        """감시 한 바퀴마다 부릅니다. 로그인이 끝났으면 True."""
+        if not self.on or time.time() < self.next:
+            return False
+        self.next = time.time() + 2
+        try:
+            if self.tab is None or self.tab.is_closed():
+                if has_login_cookie(self.page):      # 원래 창에서 로그인했을 때
+                    self.close()
+                    return True
+                self._open()
+                return False
+            st = self.tab.evaluate(LOGIN_STATE_JS)
+            if st["onLogin"]:
+                self._fill()                   # 보안문자가 틀려 칸이 비워졌으면 다시 채움
+                return False
+            if not has_login_cookie(self.page):
+                return False
+        except Exception as e:
+            if browser_gone(e) and not self.page_alive():
+                raise
+            self.next = time.time() + min(300, 10 * max(1, self.tries))
+            print(f"\n[{now()}] (다시 로그인) 로그인 화면 확인 실패, 조금 뒤 다시 해요: {str(e)[:100]}")
+            return False
+        self.close()
+        return True
+
+    def page_alive(self):
+        try:
+            return not self.page.is_closed()
+        except Exception:
+            return False
+
+
 def ensure_login(page):
+    """로그인돼 있으면 바로 극장별 예매 화면으로, 아니면 바로 로그인 화면을 띄웁니다. 저장된 로그인이 정말 통하는지도 봅니다."""
+    old = has_login_cookie(page)
+    ensure_login_screen(page)
+    LOGIN_BAD[0] = False
+    ok = login_check(page)
+    if ok is not True and old and LOGIN["id"] and LOGIN["pw"]:      # 저장돼 있던 로그인이 안 통함 → 새로 로그인
+        print(f"[{now()}] 저장된 로그인을 CGV가 받아 주는지 확인되지 않아서 새로 로그인할게요.")
+        drop_login(page)
+        ensure_login_screen(page)
+        ok = login_check(page)
+    if ok is not True:
+        print(f"[{now()}] ⚠ 로그인이 통하는지 CGV에서 확인하지 못했어요. 자리를 잡을 때 거절되면 바로 알려드릴게요.")
+
+
+def ensure_login_screen(page):
     """로그인돼 있으면 바로 극장별 예매 화면으로, 아니면 바로 로그인 화면을 띄웁니다."""
     if has_login_cookie(page) and open_cinema_page(page):
         print(f"[{now()}] 로그인 상태 확인됨")
@@ -2069,6 +2275,30 @@ async (body) => {
 """
 
 
+HOLD_SITE_JS = """
+async (body) => {""" + SITE_REQ_JS + """
+  const t0 = performance.now();
+  try {
+    const f = siteFetch();
+    if (!f) return null;
+    const r = await f('https://api.cgv.co.kr/cnm/seatTemp/seatTempPrmp', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    return {status: r.status, text: await r.text(), ms: Math.round(performance.now() - t0)};
+  } catch (e) {
+    return {status: 0, text: String(e), ms: Math.round(performance.now() - t0)};
+  }
+}
+"""
+
+
+def login_refused(res):
+    """잡기 요청이 로그인 때문에 거절됐는지 (12/24 06:10 실제 답: 상태 422, statusCode -401)."""
+    try:
+        return res.get("status") == 401 or json.loads(res.get("text") or "").get("statusCode") == -401
+    except Exception:
+        return False
+
+
 CUST_JS = """
 () => {
   for (const st of [sessionStorage, localStorage]) {
@@ -2120,7 +2350,7 @@ async (skip) => {
     if (skip.includes(base)) continue;
     let t = '';
     try { t = await (await fetch(u, {cache: 'force-cache'})).text(); } catch (e) { continue; }
-    if (t.includes('scnYmd') || t.includes('/cnm/atkt/')) out.push({base, url: u, text: t.slice(0, 1400000)});
+    if (t.includes('scnYmd') || t.includes('/cnm/atkt/') || t.includes('bffPrefix') || t.includes('autologinUpdateAccessToken')) out.push({base, url: u, text: t.slice(0, 1400000)});
   }
   return out;
 }
@@ -2234,6 +2464,13 @@ def direct_hold(page, show, seats):
     names = ", ".join(seat_name(s) for s in seats)
     try:
         res = page.evaluate(HOLD_JS, body)
+        if login_refused(res):
+            LOGIN_BAD[0] = True
+            print(f"[{now()}] ⚡ (바로 잡기) CGV가 로그인을 안 받아 줬어요 ({res.get('ms')}ms, 상태 {res.get('status')}) → CGV 화면 방식으로 한 번 더 보내요")
+            again = page.evaluate(HOLD_SITE_JS, body)
+            if again:
+                res = again
+                LOGIN_BAD[0] = login_refused(again) or again.get("status") != 200
         data = (json.loads(res["text"]).get("data") or {}) if res.get("status") == 200 else {}
     except Exception as e:
         print(f"[{now()}] ⚡ (바로 잡기) {names} → 요청 실패 ({str(e)[:80]}) → 화면으로 해요")
@@ -3024,9 +3261,45 @@ def main(chosen=None, jobs=None):
             st["api_fail"] = st.get("api_fail", 0) + 1
             st["api_fail_t"] = time.time()
 
+        relogin = ReLogin(page)
+        login_next = [time.time() + LOGIN_CHECK_SEC]
+        login_no = [0]
+
+        def watch_login():
+            """로그인이 통하는지 LOGIN_CHECK_SEC마다 확인하고, 안 통하면 감시를 이어 가면서 새 탭에서 다시 로그인하게 한다."""
+            if relogin.tick():
+                LOGIN_BAD[0], login_no[0], CUST[0] = False, 0, None
+                watch_cust(page)
+                back_to_watch()
+                for s_ in states:              # 로그인이 안 통하는 동안 나온 자리가 아직 있으면 바로 잡게
+                    for k_ in ("tried", "known", "cache"):
+                        s_[k_].clear()
+                login_next[0] = time.time() + LOGIN_CHECK_SEC
+                good = login_check(page)
+                print(f"\n[{now()}] ✅ 다시 로그인했어요" + ("" if good else " (통하는지는 아직 확인 못 함)"))
+                telegram("✅ CGV에 다시 로그인했어요. 이제 자리가 나오면 바로 잡아요." if good
+                         else "ℹ CGV에 다시 로그인했는데 통하는지는 확인하지 못했어요. 감시는 계속해요.")
+                return
+            if relogin.on or in_rest():             # 쉬는 시간엔 묻지 않고, 끝나면 바로 확인
+                return
+            if LOGIN_BAD[0]:
+                relogin.begin("잡기 요청이 로그인 때문에 거절됨")
+            elif time.time() >= login_next[0]:
+                login_next[0] = time.time() + LOGIN_CHECK_SEC
+                if login_check(page) is False:
+                    login_no[0] += 1
+                    login_next[0] = time.time() + 5         # 한 번 어긋난 걸로 로그인을 지우지 않게 바로 다시 확인
+                    if login_no[0] >= 2:
+                        relogin.begin("CGV가 내 로그인을 모른다고 답함")
+                else:
+                    login_no[0] = 0
+
         def back_to_watch():
             nonlocal page_opened_at
-            if not open_cinema_page(page):
+            if relogin.on:                      # 다시 로그인하는 중: 로그인 없이 화면만 열어 두고 감시는 계속
+                safe_goto(page, CINEMA_URL)
+                CUR["site"] = CUR["date"] = None
+            elif not open_cinema_page(page):
                 raise LoggedOut()
             page_opened_at = time.time()
             last_click[0] = time.time()          # 화면을 새로 열면서 날짜를 하나 눌렀어요
@@ -3056,8 +3329,9 @@ def main(chosen=None, jobs=None):
                 tried.clear()
                 st["reset"] = time.time()
             try:
-                if time.time() - page_opened_at > RELOAD_PAGE_EVERY_MIN * 60:
+                if not relogin.on and time.time() - page_opened_at > RELOAD_PAGE_EVERY_MIN * 60:
                     back_to_watch()
+                watch_login()
                 report_req()
                 hold_ready()
                 if in_rest():
@@ -3075,6 +3349,7 @@ def main(chosen=None, jobs=None):
                             s_.get(k_, {}).clear()
                     print(f"\n[{now()}] ⏰ 쉬는 시간이 끝나서 다시 감시해요.")
                     back_to_watch()
+                    login_next[0] = 0
                 if st.pop("want_reload", False):
                     back_to_watch()             # 직접 물어봐서 찾은 새 날짜의 버튼을 화면에 띄운다
 
@@ -3194,7 +3469,7 @@ def main(chosen=None, jobs=None):
                     # 직접 묻기가 3번 연달아 안 되면 API_RETRY_SEC 동안은 예전처럼 날짜를 누른다.
                     ask = DIRECT_ASK and st.get("api_fail", 0) < 3
                     if d in btn and ask:
-                        if not has_login_cookie(page):
+                        if not relogin.on and not has_login_cookie(page):
                             raise LoggedOut()
                         try:
                             data = ask_data(page, th, d)
@@ -3561,11 +3836,18 @@ def main(chosen=None, jobs=None):
                     when = (f"{th['name']} {MOVIE_KEYWORD} {show.get('scnsNm') or SCREEN_KEYWORD} {int(show['scnYmd'][6:])}일 "
                             f"{show['scnsrtTm'][:2]}:{show['scnsrtTm'][2:4]} "
                             f"{show.get('sbtdivNm', '')} {', '.join(seat_name(x) for x in pick)}")
+                    if relogin.on:
+                        tried[sig] = MAX_TRIES
+                        print(f"\n[{now()}] 🔔 자리를 봤지만 로그인이 안 통해서 못 잡아요: {when}")
+                        telegram(f"🔔 CGV 자리 발견! ({reason}) {when}\n로그인이 안 통해서 프로그램은 못 잡아요. "
+                                 f"지금 휴대폰 CGV 앱에서 직접 잡아 주세요!")
+                        continue
                     if tried[sig] == 1:
                         telegram(f"🔔 CGV 자리 발견! ({reason}) {when} → 예매 시도 중 "
                                  + ("(IMAX 관람권으로 결제할게요)" if VOUCHER else "(곧 QR 보내드릴게요)"))
                     try:
                         outcome = book(page, th, show, pick, reason, all_seats)
+                        LOGIN_BAD[0] = False              # 화면에서 자리를 잡았으면 로그인은 통하는 것
                         seat_cache.pop(key, None)
                         if outcome == "paid":
                             st["done"] += 1
@@ -3620,6 +3902,7 @@ def main(chosen=None, jobs=None):
                 stop_blocked(page, e)
                 break
             except LoggedOut:
+                relogin.close()
                 if page_blocked(page):
                     stop_blocked(page, "로그인 화면에 이용 제한 표시")
                     break
