@@ -210,6 +210,130 @@ def favor_order(rot, near, past=()):
     return [fav] + others[:half] + [fav] + others[half:]
 
 
+QUICK_ON = True        # 12/23 깅이 "속도 보완": 남은 수를 그 관 회차만 오는 작은 요청(searchAtktAdncSeatInfo)으로 묻는다. 배포판에서는 끔.
+                       # 회사 PC 실측으로 상영표(극장 전체 회차, 195KB)가 0.36초로 가장 느렸다(좌석표 0.16초). 작은 요청은 CGV 화면이
+                       # 회차를 고를 때 보내는 것과 같은 주소·값(12/18 예매요청기록)이고 응답은 3KB쯤. 상영표 대신 보내므로 요청 수는 그대로.
+QUICK_PER_FULL = 3     # 작은 요청 3번에 상영표 1번 (상영표에만 있는 '결제 중 수'·새 회차 확인용)
+QUICK_NEED = 3         # 회차마다 상영표와 이만큼 견줘 차이가 늘 같을 때만 믿는다
+
+
+class QuickCount:
+    """한 날짜의 '작은 남은 수 요청'을 믿어도 되는지 재고, 믿을 만하면 상영표 대신 쓰게 한다.
+    켜자마자는 상영표와 번갈아 물어 견주기만 한다: 앞뒤 상영표의 남은 수가 같은 때 그 사이 작은 요청 값과의 차이가 늘 같고,
+    상영표보다 빠르면 켠다. 값이 어긋나거나, 바뀐 수가 늦게 오거나, 더 느리거나, 답이 이상하면 끄고 상영표만 쓴다."""
+
+    def __init__(self):
+        self.mode = "시험"            # 시험 → 켜짐 / 꺼짐
+        self.why = ""
+        self.rows = []                # 마지막 상영표에서 우리가 보는 회차 줄
+        self.full = {}                # 회차 → 마지막 상영표의 남은 수
+        self.moved = {}               # 회차 → (바뀌기 전, 바뀐 뒤): 다음 작은 요청이 바뀐 수를 아는지 본다
+        self.quick = None             # 마지막 상영표 뒤에 받은 작은 요청 값 {회차: 수} (시험 때 견줄 것)
+        self.since = 0                # 마지막 상영표 뒤 작은 요청 횟수
+        self.diff = {}                # 회차 → {차이: 횟수}
+        self.t_full, self.t_quick = [], []
+        self.fail = self.stale = self.fresh = 0
+
+    def off(self, why):
+        self.mode, self.why = "꺼짐", why
+
+    def offset(self, seq):
+        """작은 요청 값 - 상영표 남은 수. 아직 믿을 만큼 견주지 못했으면 None."""
+        c = self.diff.get(seq) or {}
+        if not c:
+            return None
+        o, n = max(c.items(), key=lambda kv: kv[1])
+        return o if n >= QUICK_NEED and n >= sum(c.values()) * 0.8 else None
+
+    def due(self):
+        """이번 차례에 작은 요청을 보낼 차례인가."""
+        if self.mode == "꺼짐" or not self.rows:
+            return False
+        return self.since < (QUICK_PER_FULL if self.mode == "켜짐" else 1)
+
+    def url(self, site):
+        x = max(self.rows, key=lambda v: str(v.get("scnsrtTm")))       # 가장 늦은 회차로 묻는다 (지난 회차로 묻지 않게)
+        return (f"/api/v1/booking/searchAtktAdncSeatInfo?coCd=A420&siteNo={site}&scnYmd={x['scnYmd']}&scnsNo={x['scnsNo']}"
+                f"&scnSseq={x['scnSseq']}&dblfrRpsntYn={x.get('dblfrRpsntYn') or 'N'}&cxprdYn={x.get('cxprdYn') or 'N'}"
+                f"&hotdlYn={x.get('hotdlYn') or 'N'}&movNo={x['movNo']}")
+
+    def on_full(self, rows, took=None):
+        """상영표를 받을 때마다: rows = 우리가 보는 회차 줄들. 작은 요청과 견준 결과가 나오면 mode가 바뀐다."""
+        if self.mode == "꺼짐":
+            return
+        if (not rows or len({x.get("scnsNo") for x in rows}) != 1 or len({x.get("scnYmd") for x in rows}) != 1
+                or not all(x.get("movNo") and str(x.get("frSeatCnt") or "").isdigit() for x in rows)):
+            self.rows, self.quick, self.since = [], None, 0            # 관이 여럿이거나 값이 모자라면 상영표만
+            return
+        if took is not None:
+            self.t_full = (self.t_full + [took])[-40:]
+        new = {str(x["scnSseq"]): int(x["frSeatCnt"]) for x in rows}
+        if self.quick is not None:
+            for k, v in new.items():
+                if k in self.quick and self.full.get(k) == v:
+                    c = self.diff.setdefault(k, {})
+                    c[self.quick[k] - v] = c.get(self.quick[k] - v, 0) + 1
+                    if sum(c.values()) > 60:                           # 오래된 것은 반으로 줄여 요즘 것을 더 믿는다
+                        self.diff[k] = {o: n // 2 for o, n in c.items() if n // 2}
+        self.moved = {k: (self.full[k], v) for k, v in new.items() if k in self.full and self.full[k] != v}
+        self.rows, self.full, self.quick, self.since = [dict(x) for x in rows], new, None, 0
+        self.judge()
+
+    def judge(self):
+        seqs = list(self.full)
+        if self.stale >= 3 and self.stale > self.fresh:      # 풀렸다가 바로 다시 잡힌 것도 늦은 것처럼 보여서 3번까지는 봐준다
+            return self.off("바뀐 남은 수가 늦게 와요")
+        if any(sum(self.diff.get(k, {}).values()) >= 10 and self.offset(k) is None for k in seqs):
+            return self.off("상영표의 남은 수와 맞지 않아요")
+        if len(self.t_quick) >= 5 and len(self.t_full) >= 3:
+            q, f = sorted(self.t_quick)[len(self.t_quick) // 2], sorted(self.t_full)[len(self.t_full) // 2]
+            if q > f * 0.8:
+                return self.off(f"상영표보다 빠르지 않아요 ({q:.2f}초·상영표 {f:.2f}초)")
+            if self.mode == "시험" and seqs and all(self.offset(k) is not None for k in seqs):
+                self.mode, self.why = "켜짐", f"{q:.2f}초·상영표 {f:.2f}초"
+
+    def bad(self, why):
+        self.since += 1
+        self.fail += 1
+        if self.fail >= 3:
+            self.off(why)
+
+    def on_quick(self, text, took):
+        """작은 요청의 답을 받았을 때. 켜져 있으면 상영표 줄 모양(남은 수만 새것, _quick 표시)으로 돌려주고, 아니면 None."""
+        try:
+            got = {str(x["scnSseq"]): int(x["movbktCnt"]) for x in json.loads(text)["data"]["atktScnSseqList"]
+                   if x.get("scnYmd") == self.rows[0]["scnYmd"] and x.get("scnsNo") == self.rows[0]["scnsNo"]}
+        except Exception:
+            got = {}
+        if not got or any(k not in got for k in self.full):
+            self.bad("작은 요청의 답이 달라요")
+            return None
+        self.fail = 0
+        self.since += 1
+        self.t_quick = (self.t_quick + [took])[-40:]
+        for k, (a, b) in self.moved.items():
+            o = self.offset(k)
+            if o is not None and got[k] - o in (a, b):
+                self.fresh += got[k] - o == b
+                self.stale += got[k] - o == a
+        self.moved = {}
+        self.quick = got if self.quick is None else {k: v for k, v in got.items() if self.quick.get(k) == v}
+        if self.mode != "켜짐" or any(self.offset(k) is None for k in self.full):
+            return None
+        return [dict(x, frSeatCnt=str(max(0, got[str(x["scnSseq"])] - self.offset(str(x["scnSseq"])))), _quick=True)
+                for x in self.rows]
+
+
+def quick_on():
+    if not QUICK_ON:
+        return False
+    try:
+        import tg_send
+        return not tg_send.is_share()
+    except Exception:
+        return True
+
+
 HELD_FETCH_GAP = 5     # '숨은 잡기'를 알아채 좌석표를 다시 받는 건 이 초에 한 번까지만 (요청이 확 늘지 않게)
 HELD_FORMS = ("frtmp-fr-mv", "frtmp-fr", "mv")   # 결제 중 좌석 수를 구하는 식 후보 (앞의 것부터 믿어 본다)
 
@@ -2642,7 +2766,7 @@ def main(chosen=None, jobs=None):
         burst_box, burst_done, burst_n = {}, [0.0], [0]   # 한꺼번에 받아 둔 상영표 (극장, 날짜) → (시각, 응답) / 마지막으로 한 때 / 횟수
         sweep_secs = []                 # 5분 넘겨 풀린 자리를 발견한 시각의 초 (확인용, 매분 풀리는 초가 맞는지)
         life_n = []                     # 풀린 좌석이 다시 잡히기까지 걸린 초 (확인용, 한 시간마다 요약)
-        lat = {"상영표": [], "좌석표": []}   # CGV 답을 받는 데 걸린 초 (확인용, 한 시간마다 요약. 자리를 얼마나 늦게 보는지 알려고)
+        lat = {"상영표": [], "남은 수": [], "좌석표": []}   # CGV 답을 받는 데 걸린 초 (확인용, 한 시간마다 요약. 자리를 얼마나 늦게 보는지 알려고)
         gaps = {}                       # 날짜 → 같은 날짜를 다시 본 간격(초)들 (확인용)
 
         def pct(v, q):
@@ -2826,6 +2950,61 @@ def main(chosen=None, jobs=None):
                 body = re.sub(r"\s+", " ", r["text"])[:160]
                 raise RuntimeError(f"상영표 대신 다른 응답이 왔어요 (HTTP {r['status']}): {body!r}") from None
 
+        def is_mine(x):
+            return (MOVIE_KEYWORD in (x.get("movNm") or x.get("prodNm") or "") and hall_match(SCREEN_KEYWORD, x.get("scnsNm"))
+                    and (not SUBTITLE_FILTER or x.get("sbtdivNm") == SUBTITLE_FILTER))
+
+        def is_wanted(x, d):
+            """우리가 자리를 보는 회차인가 (영화·관·시간대가 맞고 아직 안 지난 것)."""
+            hhmm = str(x.get("scnsrtTm") or "")[:4]
+            return is_mine(x) and time_tier(hhmm) is not None and not night_skipped(hhmm) and not too_soon(d, hhmm)
+
+        def ask_data(page, th, d):
+            """이 날짜의 회차별 남은 수를 한 번 묻는다: 작은 요청(QuickCount)을 믿을 수 있으면 그것으로, 아니면 상영표로.
+            어느 쪽이든 요청 한 번이고 간격(POLL_SEC)도 같아요."""
+            q = st.setdefault("quick", {}).setdefault((th["site_no"], d), QuickCount())
+            was = q.mode
+            if quick_on() and q.due() and time.time() >= slow_until[0] and (th["site_no"], d) not in burst_box:
+                t_next = max(time.time(), last_click[0] + POLL_SEC)
+                ds = [x for x in DATES if x in st.get("btn", ()) and x not in st.get("past", ())]
+                if len(ds) < 2 or burst_off[0] or burst_target(t_next, burst_done[0]) is None:
+                    wait = POLL_SEC - (time.time() - last_click[0])
+                    if wait > 0:
+                        page.wait_for_timeout(int(wait * 1000))
+                    last_click[0] = t_ask = time.time()
+                    r = page.evaluate(API_STATUS_JS, q.url(th["site_no"]))
+                    took = time.time() - t_ask
+                    if r["status"] == 403 and is_block_text(r["text"]):
+                        raise Blocked("HTTP 403 이용 제한 화면")
+                    rows = None
+                    if r["status"] == 200:
+                        lat["남은 수"].append(took)
+                        dump_raw("남은수원문", r["text"])
+                        rows = q.on_quick(r["text"], took)
+                    else:
+                        q.bad(f"작은 요청을 못 받아요 (HTTP {r['status']})")
+                    quick_say(q, was, d)
+                    if rows is not None:
+                        return rows
+                    if r["status"] == 0 or r["status"] >= 500:
+                        raise ServerSlow(f"남은 수 요청 {'HTTP ' + str(r['status']) if r['status'] else str(r['text'])[:80]}, {took:.1f}초 걸림")
+                    was = q.mode                       # 견주는 중이거나 답이 이상함 → 이어서 상영표를 묻는다 (간격은 paced_api가 지킴)
+            n_lat = len(lat["상영표"])
+            data = paced_api(page, th, d)
+            if quick_on():
+                q.on_full([x for x in data if is_wanted(x, d)], lat["상영표"][-1] if len(lat["상영표"]) > n_lat else None)
+                quick_say(q, was, d)
+            return data
+
+        def quick_say(q, was, d):
+            if q.mode == was:
+                return
+            if q.mode == "켜짐":
+                print(f"\n[{now()}] ⚡ {int(d[6:])}일은 {SCREEN_KEYWORD} 회차만 묻는 작은 요청으로 남은 수를 봐요 "
+                      f"({q.why}, {QUICK_PER_FULL}번에 한 번은 상영표로 확인, 요청 수는 그대로)")
+            else:
+                print(f"\n[{now()}] (작은 요청) {int(d[6:])}일은 상영표로만 볼게요: {q.why}")
+
         slow_said = [0.0]              # '답이 느려요'를 마지막으로 적은 때
 
         def server_slow(st, d, e):
@@ -2892,7 +3071,7 @@ def main(chosen=None, jobs=None):
                 if resting[0]:
                     resting[0] = False
                     for s_ in states:              # 쉬는 동안 바뀐 좌석을 '방금 풀림'으로 잘못 재지 않게
-                        for k_ in ("prog", "gone", "free", "known", "cache", "seen_d"):   # 좌석도 처음부터 다시 받는다 (2시간 전 좌석으로 예매 시도하지 않게)
+                        for k_ in ("prog", "gone", "free", "known", "cache", "seen_d", "full_t", "held"):   # 좌석도 처음부터 다시 받는다 (2시간 전 좌석으로 예매 시도하지 않게)
                             s_.get(k_, {}).clear()
                     print(f"\n[{now()}] ⏰ 쉬는 시간이 끝나서 다시 감시해요.")
                     back_to_watch()
@@ -3018,7 +3197,7 @@ def main(chosen=None, jobs=None):
                         if not has_login_cookie(page):
                             raise LoggedOut()
                         try:
-                            data = paced_api(page, th, d)
+                            data = ask_data(page, th, d)
                             if d in announced and not any(MOVIE_KEYWORD in (x.get("movNm") or x.get("prodNm") or "")
                                                           and hall_match(SCREEN_KEYWORD, x.get("scnsNm")) for x in data):
                                 raise RuntimeError("전에 보이던 회차가 하나도 안 왔어요")   # 빈 답을 '회차 없음'으로 믿지 않게
@@ -3103,6 +3282,9 @@ def main(chosen=None, jobs=None):
                     t_data = time.time()                     # 이 날짜 상영표를 받은 때
                     seen_d = st.setdefault("seen_d", {})     # 날짜 → 직전에 상영표를 받은 때 (발견이 얼마나 늦을 수 있었는지 기록용)
                     t_prev_d, seen_d[d] = seen_d.get(d), t_data
+                    t_prev_f = st.setdefault("full_t", {}).get(d)      # 직전에 상영표(결제 중 수가 있는 것)를 받은 때
+                    if not any(x.get("_quick") for x in shows):
+                        st["full_t"][d] = t_data
                     if t_prev_d and t_data - t_prev_d < 600:
                         gaps.setdefault(d, []).append(t_data - t_prev_d)
                     for x in show_order(shows, known, d):
@@ -3119,13 +3301,15 @@ def main(chosen=None, jobs=None):
                         # 12/21 깅이 "더 파고들어": 상영표 응답의 frtmpSeatCnt·mvSeatCnt(CGV 화면은 안 쓰는 값)로 '결제 중(04) 좌석 수'를 셈할 수 있어 보인다 (held_guess).
                         # 맞다면 남은 수가 그대로여도(풀리자마자 4초 안에 남이 잡은 경우) 누가 잡았다는 걸 상영표만으로 안다.
                         # → 좌석표를 한 번 받아 그 자리가 원하는 자리면 5분 뒤 풀림 집중 보기(⏳)를 건다. 같은지 확인되기 전엔 적기만 한다.
-                        guess = held_guess(x)
+                        quick = bool(x.get("_quick"))       # 작은 요청으로 받은 줄: 남은 수만 새것이라 '결제 중 수'는 견주지 않는다
+                        guess = {} if quick else held_guess(x)
                         held_seen = st.setdefault("held", {})
                         g_prev = held_seen.get(key) or {}
-                        held_seen[key] = guess
+                        if not quick:
+                            held_seen[key] = guess
                         f_ok = held_form(st)
                         f_use = f_ok or next((f for f in HELD_FORMS if f in guess), None)
-                        if (f_use and f_use in g_prev and guess.get(f_use, 0) > g_prev[f_use]
+                        if (f_use and f_use in g_prev and f_use in guess and guess[f_use] > g_prev[f_use]
                                 and key in known and fr == known[key]):
                             go = bool(f_ok) and time.time() - st.get("held_fetch_t", 0) >= HELD_FETCH_GAP
                             st["held_hidden"] = st.get("held_hidden", 0) + 1
@@ -3187,6 +3371,9 @@ def main(chosen=None, jobs=None):
                                     "(k) => (window.__pdSeatRaw && window.__pdSeatRaw.get(k)) || ''",
                                     f"{d}_{x['scnsNo']}_{x['scnSseq']}"))
                             held_check(st, guess, len(now04), f"{int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}")
+                            if quick and f_ok:
+                                # 작은 요청으로 안 변화는 좌석표로 이미 봤으니, 다음 상영표가 그걸 '숨은 잡기'로 다시 세지 않게 맞춰 둔다
+                                held_seen[key] = {f_ok: len(now04) + held_offset(st, f_ok)}
                             for loc in list(prog):
                                 if loc not in now04:
                                     del prog[loc]
@@ -3213,7 +3400,10 @@ def main(chosen=None, jobs=None):
                                     bits.append(f"남은 수 {fr_was}→{fr}")
                                     if f_use and f_use in guess and f_use in g_prev:
                                         off = held_offset(st, f_use)
-                                        bits.append(f"결제 중 수 {g_prev[f_use] - off}→{guess[f_use] - off}")
+                                        bits.append(f"결제 중 수 {g_prev[f_use] - off}→{guess[f_use] - off}"
+                                                    + (f", 직전 상영표 {t_data - t_prev_f:.2f}초 전" if t_prev_f else ""))
+                                    if quick:
+                                        bits.append("작은 요청으로 봄")
                                     bits.append(f"상영표 받고 {t_seat - t_data:.2f}초 뒤 좌석표")
                                     print(f"[{now()}] (확인용) 빈 모습을 못 보고 잡힌 자리 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}: "
                                           + ", ".join(sorted(missed, key=seat_sort))
