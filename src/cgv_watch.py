@@ -218,6 +218,22 @@ QUICK_ON = True        # 12/23 깅이 "속도 보완": 남은 수를 그 관 회
 QUICK_PER_FULL = 3     # 작은 요청 3번에 상영표 1번 (상영표에만 있는 '결제 중 수'·새 회차 확인용)
 QUICK_NEED = 3         # 회차마다 상영표와 이만큼 견줘 차이가 늘 같을 때만 믿는다
 
+PRE_SEAT = True        # 12/24 깅이 "잡는 과정에서 더 단축": 남은 수가 바뀐 걸 크롬이 답을 받는 그 자리에서 알아채 그 회차 좌석표를
+                       # 먼저 청한다. 예전엔 답이 파이썬으로 넘어와 풀린 뒤에야 좌석표를 청했다(진짜 크롬으로 잰 값: 작은 요청 7ms·
+                       # 상영표 19ms → 3~4ms). 파이썬이 어차피 바로 청할 좌석표 하나를 일찍 보내는 것이라 요청 수는 그대로이고,
+                       # 잡기 요청은 예전처럼 SEAT_JS만 보낸다. 헷갈릴 만한 때는 하지 않는다 (seat_pre). 배포판에서는 끔.
+PRE_SEAT_MAX_MS = 400  # 먼저 청한 좌석표는 이 시간 안에 이어 받을 때만 쓴다 (더 오래됐으면 버리고 새로 받는다)
+
+
+def pre_seat_on():
+    if not PRE_SEAT:
+        return False
+    try:
+        import tg_send
+        return not tg_send.is_share()
+    except Exception:
+        return True
+
 
 class QuickCount:
     """한 날짜의 '작은 남은 수 요청'을 믿어도 되는지 재고, 믿을 만하면 상영표 대신 쓰게 한다.
@@ -541,11 +557,25 @@ CINEMA_URL = BASE + "/cnm/movieBook/cinema"
 # → hold를 넘기면 좌석표를 풀자마자, 파이썬으로 돌아가기 전에 크롬 안에서 바로 잡기 요청을 보낸다 (요청 수는 그대로).
 #   hold.groups: 원하는 연석(좌석 위치 번호 묶음)을 좋은 순서로 적은 목록. 고르는 규칙은 hold_groups(파이썬)가 정하고 여기선 비었는지만 본다.
 SEAT_JS = """
-async ({site, d, scns, seq, hold}) => {
-  const t0 = performance.now();
-  const r = await fetch(`/api/v1/booking/searchIfSeatData?coCd=A420&siteNo=${site}&scnYmd=${d}&scnsNo=${scns}&scnSseq=${seq}`,
-                        {credentials: 'include', signal: AbortSignal.timeout(8000)});
-  const text = await r.text();
+async ({site, d, scns, seq, hold, pre_ms}) => {
+  let t0 = performance.now();
+  const k = d + '_' + scns + '_' + seq;
+  // 12/24: 남은 수 답을 받은 자리에서 이 회차 좌석표를 먼저 청해 뒀으면(API_PRE_JS) 그 답을 이어 받는다 (요청을 또 보내지 않음)
+  const pre = window.__pdSeatPre;
+  window.__pdSeatPre = null;
+  let text, early = 0, skipped = null;
+  if (pre && pre.k === k && t0 - pre.t < (pre_ms || 0)) {
+    const got = await pre.p;
+    if (got.err) throw new Error(got.err);
+    text = got.text;
+    early = t0 - pre.t;
+    t0 = pre.t;
+  } else {
+    if (pre) skipped = pre.k + ' ' + Math.round(t0 - pre.t) + 'ms';
+    const r = await fetch(`/api/v1/booking/searchIfSeatData?coCd=A420&siteNo=${site}&scnYmd=${d}&scnsNo=${scns}&scnSseq=${seq}`,
+                          {credentials: 'include', signal: AbortSignal.timeout(8000)});
+    text = await r.text();
+  }
   const t1 = performance.now();
   const j = JSON.parse(text);
   const wheel = x => x.seatSalfrmCd === '04' || /장애|휠체어/.test(String(x.stkndNm) + String(x.seatSalfrmNm || ''));
@@ -559,7 +589,8 @@ async ({site, d, scns, seq, hold}) => {
       const body = {...hold.body, seatPrmpDataList: g.map(l => by.get(l)).map(x => ({
         seatRowNm: x.seatRowNm, seatNo: String(x.seatNo), seatLocNo: x.seatLocNo,
         sbordNo: x.sbordNo, seatAreaNo: x.seatAreaNo, szoneNo: x.szoneNo}))};
-      const done = (o) => ({locs: g, map_ms: Math.round(t1 - t0), gap_ms: Math.round(t2 - t1), ms: Math.round(performance.now() - t2), ...o});
+      const done = (o) => ({locs: g, map_ms: Math.round(t1 - t0), gap_ms: Math.round(t2 - t1), ms: Math.round(performance.now() - t2),
+                            early_ms: Math.round(early), ...o});
       sent = fetch('/api/v1/content/seatTemp/seatTempPrmp', {
           method: 'POST', credentials: 'include', headers: {'accept': 'application/json', 'content-type': 'application/json'},
           body: JSON.stringify(body)})
@@ -569,7 +600,6 @@ async ({site, d, scns, seq, hold}) => {
   }
   // 바로 잡기용: 이 회차의 마지막 좌석 응답 원문을 창 안에 둔다 (잡은 뒤 화면을 이어 갈 때만 꺼내 씀, 최근 12개)
   const keep = window.__pdSeatRaw || (window.__pdSeatRaw = new Map());
-  const k = d + '_' + scns + '_' + seq;
   keep.delete(k);
   keep.set(k, text);
   if (keep.size > 12) keep.delete(keep.keys().next().value);
@@ -585,7 +615,8 @@ async ({site, d, scns, seq, hold}) => {
     raw4: x.seatStusCd === '04' ? {atkt: x.movAtktNo, sal: x.salNo, resv: x.resvSchdNo, ord: x.ordNo, trmn: x.trmnNo} : undefined,
     wheel: wheel(x)
   }));
-  return JSON.stringify({seats, held: await sent}, (k, v) => v === undefined ? null : v);
+  return JSON.stringify({seats, held: await sent, early: early ? Math.round(early * 10) / 10 : 0, skipped},
+                        (k, v) => v === undefined ? null : v);
 }
 """
 
@@ -1537,6 +1568,59 @@ async (url) => {
       if (v) h[k] = v;
     }
     return {status: r.status, text: await r.text(), headers: h};
+  } catch (e) {
+    return {status: 0, text: String(e), headers: {}};     // 8초 넘게 답이 없거나 인터넷이 끊김
+  }
+}
+"""
+
+
+# 12/24: API_STATUS_JS와 같은 요청 하나 + 남은 수가 바뀐 회차가 있으면 그 좌석표를 그 자리에서 먼저 청해 둔다 (PRE_SEAT).
+# 먼저 청한 것은 window.__pdSeatPre에 두고, 바로 뒤에 파이썬이 부르는 SEAT_JS가 같은 회차면 이어 받는다.
+# 어느 회차를 볼지는 파이썬과 같은 규칙(show_order: 늘어난 회차 먼저, 그다음 시작 시각 순으로 처음 바뀐 회차).
+# 답 모양이 조금이라도 다르면 아무것도 먼저 보내지 않는다 (그러면 예전과 똑같이 움직임).
+API_PRE_JS = """
+async ({url, pre}) => {
+  try {
+    const old = window.__pdSeatPre;       // 먼저 청해 놓고 쓰지 않은 좌석표가 남아 있으면 치우고 알려 준다
+    window.__pdSeatPre = null;
+    const r = await fetch(url, {credentials: 'include', signal: AbortSignal.timeout(8000)});
+    const h = {};
+    for (const k of ['cf-cache-status', 'age', 'cache-control', 'x-cache', 'x-nextjs-cache', 'etag', 'last-modified', 'date']) {
+      const v = r.headers.get(k);
+      if (v) h[k] = v;
+    }
+    const text = await r.text();
+    let early = null;
+    try {
+      if (pre && r.status === 200) {
+        const j = JSON.parse(text);
+        const list = pre.small ? j.data.atktScnSseqList : j.data;
+        const num = v => /^\\d+$/.test(String(v)) ? Number(v) : NaN;
+        const row = seq => list.find(x => x.scnYmd === pre.d && x.scnsNo === pre.scns && String(x.scnSseq) === seq);
+        const fr = pre.rows.map(w => {
+          const x = row(w.seq);
+          if (!x) return NaN;
+          if (pre.small) return Math.max(0, num(x.movbktCnt) - w.off);
+          return x.frSeatCnt ? num(x.frSeatCnt) : 0;
+        });
+        const whole = !pre.small || pre.need.every(q => { const x = row(q); return !!x && !Number.isNaN(num(x.movbktCnt)); });
+        if (whole && fr.length && fr.every(v => Number.isFinite(v))) {
+          const ch = pre.rows.map((w, i) => ({w, fr: fr[i]})).filter(o => o.fr !== o.w.known);
+          const o = ch.find(o => o.fr > o.w.known) || ch[0];
+          if (o) {
+            const k = pre.d + '_' + pre.scns + '_' + o.w.seq;
+            window.__pdSeatPre = {k, t: performance.now(),
+              p: fetch(`/api/v1/booking/searchIfSeatData?coCd=A420&siteNo=${pre.site}&scnYmd=${pre.d}&scnsNo=${pre.scns}&scnSseq=${o.w.seq}`,
+                       {credentials: 'include', signal: AbortSignal.timeout(8000)})
+                 .then(async r => ({text: await r.text()}))
+                 .catch(e => ({err: String(e)}))};
+            early = k;
+          }
+        }
+      }
+    } catch (e) {}
+    return {status: r.status, text, headers: h, early, unused: old ? old.k : null};
   } catch (e) {
     return {status: 0, text: String(e), headers: {}};     // 8초 넘게 답이 없거나 인터넷이 끊김
   }
@@ -2745,7 +2829,8 @@ def direct_hold(page, show, seats):
     try:
         if pre and pre["sig"] == ((show["scnYmd"], show["scnSseq"]), tuple(s["loc"] for s in seats)):   # 회차까지 같아야 그 답
             res = pre
-            print(f"[{now()}] ⚡ (바로 잡기) {names}: 좌석표({pre.get('map_ms')}ms)를 받고 {pre.get('gap_ms')}ms 만에 크롬 안에서 보냈어요")
+            print(f"[{now()}] ⚡ (바로 잡기) {names}: 좌석표({pre.get('map_ms')}ms)를 받고 {pre.get('gap_ms')}ms 만에 크롬 안에서 보냈어요"
+                  + (f" (좌석표는 {pre['early_ms']}ms 먼저 청함)" if pre.get("early_ms") else ""))
         else:
             res = page.evaluate(HOLD_JS, body)
         if login_refused(res):
@@ -3392,7 +3477,7 @@ def main(chosen=None, jobs=None):
             last_click[0] = time.time()          # 클릭 시점 기준 (응답 기다리는 시간은 간격에 포함)
             return refresh(page, th, d)
 
-        def paced_api(page, th, d):
+        def paced_api(page, th, d, pre=None):
             """날짜 버튼이 아직 없는(안 열린) 날짜의 상영표를 화면을 거치지 않고 직접 물어봅니다 (12/18 깅이).
             날짜 버튼 누르기와 같은 간격(POLL_SEC)을 지켜요. 주소는 설정 화면(cgv_gui)이 상영표를 받을 때 쓰는 것과 같아요."""
             t_ask = time.time()
@@ -3449,7 +3534,9 @@ def main(chosen=None, jobs=None):
                 if wait > 0:
                     page.wait_for_timeout(int(wait * 1000))
                 last_click[0] = t_ask = time.time()
-                r = page.evaluate(API_STATUS_JS, url_of(d))
+                pre = pre() if pre else None
+                r = page.evaluate(API_PRE_JS, {"url": url_of(d), "pre": pre}) if pre else page.evaluate(API_STATUS_JS, url_of(d))
+                pre_note(r, d)
             if r["status"] == 403 and is_block_text(r["text"]):
                 raise Blocked("HTTP 403 이용 제한 화면")
             took = time.time() - t_ask
@@ -3490,6 +3577,47 @@ def main(chosen=None, jobs=None):
             hhmm = str(x.get("scnsrtTm") or "")[:4]
             return is_mine(x) and time_tier(hhmm) is not None and not night_skipped(hhmm) and not too_soon(d, hhmm)
 
+        def seat_pre(th, d, q, small):
+            """(12/24) 남은 수 답을 받은 크롬이 그 자리에서 '바뀐 회차의 좌석표'를 먼저 청하게 할 거리 (PRE_SEAT, API_PRE_JS).
+            파이썬이 이번 차례에 꼭 그 좌석표부터 청할 때만 만든다: 보는 회차를 다 알고 있고, 따로 다시 볼 회차가 없고,
+            전체 다시 보기 차례가 아닐 때. 그 밖에는 None (예전과 똑같이 움직임)."""
+            try:
+                if not pre_seat_on() or not q.rows or q.mode != "켜짐":
+                    return None
+                known, recheck = st["known"], st["recheck"]
+                if (st.get("visits", {}).get(d, 0) + 1) % every.get(d, FULL_RECHECK_EVERY) == 0:
+                    return None
+                if any(k[0] == d for k in recheck) or any(k[0] == d for k in st.get("held_wait", ())):
+                    return None
+                rows = []
+                for x in sorted(q.rows, key=lambda v: str(v["scnsrtTm"])):
+                    hhmm = str(x["scnsrtTm"])[:4]
+                    if time_tier(hhmm) is None or night_skipped(hhmm) or too_soon(d, hhmm):
+                        continue
+                    key = (d, x["scnSseq"])
+                    off = q.offset(str(x["scnSseq"])) if small else 0
+                    if key not in known or off is None:
+                        return None
+                    rows.append({"seq": str(x["scnSseq"]), "known": known[key], "off": off})
+                if not rows or (small and any(q.offset(k) is None for k in q.full)):
+                    return None
+                return {"site": th["site_no"], "d": d, "scns": q.rows[0]["scnsNo"], "small": bool(small),
+                        "need": list(q.full), "rows": rows}
+            except Exception:
+                return None
+
+        def pre_note(r, d):
+            """좌석표를 먼저 청했는지·지난번 것을 못 썼는지 적어 둔다 (확인용, 처음 몇 번만)."""
+            try:
+                if r.get("early"):
+                    st["pre_n"] = st.get("pre_n", 0) + 1
+                if r.get("unused"):
+                    st["pre_lost"] = st.get("pre_lost", 0) + 1
+                    if st["pre_lost"] <= 20:
+                        print(f"[{now()}] (확인용) 먼저 청한 좌석표({r['unused']})를 쓰지 않았어요 (요청 1번 덤, 지금까지 {st['pre_lost']}번)")
+            except Exception:
+                pass
+
         def ask_data(page, th, d):
             """이 날짜의 회차별 남은 수를 한 번 묻는다: 작은 요청(QuickCount)을 믿을 수 있으면 그것으로, 아니면 상영표로.
             어느 쪽이든 요청 한 번이고 간격(POLL_SEC)도 같아요."""
@@ -3503,7 +3631,10 @@ def main(chosen=None, jobs=None):
                     if wait > 0:
                         page.wait_for_timeout(int(wait * 1000))
                     last_click[0] = t_ask = time.time()
-                    r = page.evaluate(API_STATUS_JS, q.url(th["site_no"]))
+                    pre = seat_pre(th, d, q, True)
+                    r = (page.evaluate(API_PRE_JS, {"url": q.url(th["site_no"]), "pre": pre}) if pre
+                         else page.evaluate(API_STATUS_JS, q.url(th["site_no"])))
+                    pre_note(r, d)
                     took = time.time() - t_ask
                     if r["status"] == 403 and is_block_text(r["text"]):
                         raise Blocked("HTTP 403 이용 제한 화면")
@@ -3521,7 +3652,7 @@ def main(chosen=None, jobs=None):
                         raise ServerSlow(f"남은 수 요청 {'HTTP ' + str(r['status']) if r['status'] else str(r['text'])[:80]}, {took:.1f}초 걸림")
                     was = q.mode                       # 견주는 중이거나 답이 이상함 → 이어서 상영표를 묻는다 (간격은 paced_api가 지킴)
             n_lat = len(lat["상영표"])
-            data = paced_api(page, th, d)
+            data = paced_api(page, th, d, pre=(lambda: seat_pre(th, d, q, False)) if quick_on() else None)
             if quick_on():
                 q.on_full([x for x in data if is_wanted(x, d)], lat["상영표"][-1] if len(lat["상영표"]) > n_lat else None)
                 quick_say(q, was, d)
@@ -3958,10 +4089,21 @@ def main(chosen=None, jobs=None):
                             fast = bool(groups and DIRECT_HOLD and not DIRECT_OFF[0] and CUST[0] and not relogin.on)
                             PRE_HELD[0] = None
                             got = json.loads(page.evaluate(SEAT_JS, {
-                                "site": site, "d": d, "scns": x["scnsNo"], "seq": x["scnSseq"],
+                                "site": site, "d": d, "scns": x["scnsNo"], "seq": x["scnSseq"], "pre_ms": PRE_SEAT_MAX_MS,
                                 "hold": {"groups": groups, "body": hold_body(x)} if fast else None}))
                             seats, held = got["seats"], got.get("held")
-                            lat["좌석표"].append(time.time() - t_sq - (held["ms"] / 1000 if held else 0))
+                            early = (got.get("early") or 0) / 1000       # 좌석표를 먼저 청해 둔 덕에 번 시간(초)
+                            lat["좌석표"].append(time.time() - t_sq + early - (held["ms"] / 1000 if held else 0))
+                            if early:
+                                st["pre_used"] = st.get("pre_used", 0) + 1
+                                if st["pre_used"] <= 5 or st["pre_used"] % 200 == 0:
+                                    print(f"[{now()}] (확인용) {int(d[6:])}일 {x['scnsrtTm'][:2]}:{x['scnsrtTm'][2:4]} 좌석표를 "
+                                          f"남은 수 답을 받은 자리에서 {early * 1000:.0f}ms 먼저 청했어요 (요청 수는 그대로, {st['pre_used']}번째)")
+                            if got.get("skipped"):
+                                st["pre_lost"] = st.get("pre_lost", 0) + 1
+                                if st["pre_lost"] <= 20:
+                                    print(f"[{now()}] (확인용) 먼저 청한 좌석표({got['skipped']})를 쓰지 않았어요 "
+                                          f"(요청 1번 덤, 지금까지 {st['pre_lost']}번)")
                         except Exception:
                             # 좌석표를 못 받았으면 다음 차례에 꼭 다시 받는다. 예전엔 남은 수만 새 값으로 남아 '그대로'로 보고
                             # 최대 1~2분(FULL_RECHECK_EVERY) 동안 풀린 자리를 안 봤다 (12/23)
