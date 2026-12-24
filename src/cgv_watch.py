@@ -1954,8 +1954,13 @@ VOUCHER_OPEN_TEXT = "CGV영화관람권/기프트콘"
 #  - 창이 뜨는 순간 한 번만 읽어 관람권 2장을 0장으로 봤다 → 글자는 textContent로 읽고(창이 나타나는 중엔 innerText가 비어 있을 수 있음),
 #    쓸 수 있는 장수가 찰 때까지 여러 번 읽는다.
 VOUCHER_MODAL_JS = """
+  // 12/24 12:36: 관람권이 0장이면 창에 관람권 줄(movGft)이 하나도 없다. 그 창을 못 알아봐서 닫지 못했고 [결제하기]가 또 가려졌다
+  // → 제목에 '관람권'이 든 떠 있는 창, 그것도 없으면 떠 있는 아래쪽 창(.cgv-bot-modal.active)을 관람권 창으로 본다.
   const vmodal = () => {
-    const act = [...document.querySelectorAll('.cgv-modal.active')].filter(m => m.querySelector('input[name="movGft"]')).pop();
+    const all = [...document.querySelectorAll('.cgv-modal.active')].filter(m => !/modal-alert/.test(String(m.className)));
+    const act = all.filter(m => m.querySelector('input[name="movGft"]')).pop()
+      || all.filter(m => /관람권/.test(((m.querySelector('.modal-title') || m.querySelector('h2') || {}).textContent) || '')).pop()
+      || all.filter(m => /cgv-bot-modal/.test(String(m.className))).pop();
     if (act) return act;
     const i = [...document.querySelectorAll('input[name="movGft"]')].filter(e => e.getClientRects().length &&
       (!e.checkVisibility || e.checkVisibility({checkVisibilityCSS: true}))).pop();
@@ -1983,16 +1988,17 @@ VOUCHER_STATE_JS = """
   for (const k of ['data-pd-apply', 'data-pd-close'])
     document.querySelectorAll('[' + k + ']').forEach(e => e.removeAttribute(k));
   const modal = vmodal();
-  if (!modal) return {open: false, apply: '', close: false, ready: false};
+  if (!modal) return {open: false, apply: '', close: false, ready: false, rows: 0, title: ''};
   const btns = [...modal.querySelectorAll('button')].filter(vis);
   const ap = btns.filter(b => /적용하기$/.test(norm(b.textContent))).pop();
   const cl = btns.filter(b => /btn-close/.test(String(b.className))).shift();
   if (ap) ap.setAttribute('data-pd-apply', '1');
   if (cl) cl.setAttribute('data-pd-close', '1');
-  // ready: 창의 목록이 실제로 눈에 보이는 상태인지 ('적용안함' 줄로 본다)
-  const none = modal.querySelector('label[for="mov-none"]') || modal.querySelector('input[name="movGft"]');
-  const ready = !!none && none.getClientRects().length > 0 && (!none.checkVisibility || none.checkVisibility({checkVisibilityCSS: true}));
-  return {open: true, apply: ap ? norm(ap.textContent) : '', close: !!cl, ready};
+  // ready: 창이 실제로 눈에 보이는 상태인지 ('적용안함' 줄, 없으면 제목이나 닫기 버튼으로 본다)
+  const mark = modal.querySelector('label[for="mov-none"]') || modal.querySelector('.modal-title') || cl || modal;
+  const ready = mark.getClientRects().length > 0 && (!mark.checkVisibility || mark.checkVisibility({checkVisibilityCSS: true}));
+  return {open: true, apply: ap ? norm(ap.textContent) : '', close: !!cl, ready, rows: modal.querySelectorAll('input[name="movGft"]').length,
+          title: norm(((modal.querySelector('.modal-title') || {}).textContent) || '').slice(0, 30)};
 }
 """
 
@@ -2033,8 +2039,7 @@ def close_voucher_modal(page):
             elif how == "Esc":
                 page.keyboard.press("Escape")
             elif how == "숨김":       # 끝까지 안 닫히면 [결제하기]를 가리지 않게만 한다
-                page.evaluate("() => document.querySelectorAll('.cgv-modal.active').forEach(m => {"
-                              " if (m.querySelector('input[name=\"movGft\"]')) m.classList.remove('active'); })")
+                page.evaluate("() => {" + VOUCHER_MODAL_JS + " const m = vmodal(); if (m) m.classList.remove('active'); }")
             end = time.time() + 1.0
             while time.time() < end and page.evaluate(VOUCHER_STATE_JS)["open"]:
                 page.wait_for_timeout(80)
@@ -2079,7 +2084,8 @@ def pay_with_voucher(page, n):
         return None, "[CGV영화관람권/기프트콘] 버튼을 못 찾았어요"
     t0, items, ok, first, ready_t = time.time(), [], [], "", None
     # 쓸 수 있는 n장이 보일 때까지 읽는다 (창이 뜨는 순간엔 덜 준비돼 있을 수 있다).
-    # 목록이 눈에 보인 뒤 3초가 지나도 모자라면 정말 없는 것으로 본다 (관람권이 없을 때 토스 QR이 너무 늦어지지 않게). 길어도 8초.
+    # 창이 눈에 보인 뒤 3초(관람권 줄이 아예 없으면 2.5초)가 지나도 모자라면 정말 없는 것으로 본다
+    # (관람권이 없을 때 토스 QR이 너무 늦어지지 않게). 길어도 8초.
     while time.time() - t0 < 8:
         items = [x for x in page.evaluate(VOUCHER_LIST_JS) if x["vis"]]
         ok = [x for x in items if x["imax"] and (x["checked"] or not x["disabled"])]
@@ -2087,9 +2093,10 @@ def pay_with_voucher(page, n):
             first = f"{time.time() - t0:.1f}초에 {voucher_note(items)}"
         if len(ok) >= n:
             break
-        if ready_t is None and page.evaluate(VOUCHER_STATE_JS)["ready"]:
+        vst = page.evaluate(VOUCHER_STATE_JS)
+        if ready_t is None and vst["ready"]:
             ready_t = time.time()
-        if ready_t and time.time() - ready_t > 3:
+        if ready_t and time.time() - ready_t > (3 if items else 2.5):
             break
         page.wait_for_timeout(100)
     note = voucher_note(items)
@@ -2097,7 +2104,8 @@ def pay_with_voucher(page, n):
           + (f" (처음 보인 건 {first})" if first and not first.endswith(note) else ""))
     if len(ok) < n:
         dump_voucher(page)
-        close_voucher_modal(page)
+        if not close_voucher_modal(page):
+            print(f"[{now()}] 관람권 창이 닫히지 않았어요")
         return None, f"쓸 수 있는 IMAX 영화관람권이 {len(ok)}장이에요 (필요 {n}장)"
     if any(x["checked"] and not x["imax"] for x in items):
         close_voucher_modal(page)
