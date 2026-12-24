@@ -1899,7 +1899,9 @@ PAGE_STATE_JS = """
 
 def page_state(page):
     try:
-        return page.evaluate(PAGE_STATE_JS)
+        st = page.evaluate(PAGE_STATE_JS)
+        st["modals"] = [re.sub(r"\d{9,}", "(번호)", m) for m in st.get("modals") or []]    # 관람권 번호 같은 긴 숫자는 기록에 안 남긴다
+        return st
     except Exception as e:
         return {"url": getattr(page, "url", "?"), "error": str(e)[:100]}
 
@@ -1946,12 +1948,52 @@ def check_seat_taken_modal(page):
 #   -> 최종결제금액 0원 -> 전체 약관 동의 -> [0원 결제하기] -> /mpy/purchase/… '결제완료'
 VOUCHER_OPEN_TEXT = "CGV영화관람권/기프트콘"
 
+# 12/24 12:16·12:22 실제 화면에서 두 번 실패한 뒤 고친 것 (깅이가 보낸 화면 파일로 확인):
+#  - 결제 화면에는 닫힌 창(.cgv-modal)이 28개나 남아 있고 저마다 [적용하기]·[닫기] 버튼이 있다. 예전엔 문서 맨 끝의 버튼을 눌러서
+#    관람권 창의 [적용하기]는 못 누르고(4초 뒤 실패), 창도 못 닫아 [결제하기]를 가렸다 → 버튼은 떠 있는 관람권 창(.active) 안에서만 찾는다.
+#  - 창이 뜨는 순간 한 번만 읽어 관람권 2장을 0장으로 봤다 → 글자는 textContent로 읽고(창이 나타나는 중엔 innerText가 비어 있을 수 있음),
+#    쓸 수 있는 장수가 찰 때까지 여러 번 읽는다.
+VOUCHER_MODAL_JS = """
+  const vmodal = () => {
+    const act = [...document.querySelectorAll('.cgv-modal.active')].filter(m => m.querySelector('input[name="movGft"]')).pop();
+    if (act) return act;
+    const i = [...document.querySelectorAll('input[name="movGft"]')].filter(e => e.getClientRects().length &&
+      (!e.checkVisibility || e.checkVisibility({checkVisibilityCSS: true}))).pop();
+    return i ? (i.closest('.cgv-modal') || i.closest('[role="dialog"]')) : null;
+  };
+"""
+
 VOUCHER_LIST_JS = """
-() => [...document.querySelectorAll('input[name="movGft"]')].filter(e => e.id && e.id !== 'mov-none').map(e => {
-  const l = document.querySelector('label[for="' + e.id + '"]');
-  return {id: e.id, imax: /IMAX/i.test(l ? l.innerText : ''), checked: e.checked, disabled: e.disabled,
-          vis: !!(l && l.getClientRects().length)};
-})
+() => {""" + VOUCHER_MODAL_JS + """
+  const modal = vmodal();
+  if (!modal) return [];
+  return [...modal.querySelectorAll('input[name="movGft"]')].filter(e => e.id && e.id !== 'mov-none').map(e => {
+    const l = modal.querySelector('label[for="' + e.id + '"]');
+    return {id: e.id, imax: /IMAX/i.test(l ? l.textContent : ''), checked: e.checked, disabled: e.disabled,
+            vis: !!(l && l.getClientRects().length)};
+  });
+}
+"""
+
+# 관람권 창이 떠 있는지, 그 창의 [N원 적용하기]·[닫기] 버튼 (누를 버튼에 표시를 남겨 그 버튼만 누른다)
+VOUCHER_STATE_JS = """
+() => {""" + VOUCHER_MODAL_JS + """
+  const norm = t => t.replace(/\\s+/g, ' ').trim();
+  const vis = e => e.getClientRects().length > 0;
+  for (const k of ['data-pd-apply', 'data-pd-close'])
+    document.querySelectorAll('[' + k + ']').forEach(e => e.removeAttribute(k));
+  const modal = vmodal();
+  if (!modal) return {open: false, apply: '', close: false, ready: false};
+  const btns = [...modal.querySelectorAll('button')].filter(vis);
+  const ap = btns.filter(b => /적용하기$/.test(norm(b.textContent))).pop();
+  const cl = btns.filter(b => /btn-close/.test(String(b.className))).shift();
+  if (ap) ap.setAttribute('data-pd-apply', '1');
+  if (cl) cl.setAttribute('data-pd-close', '1');
+  // ready: 창의 목록이 실제로 눈에 보이는 상태인지 ('적용안함' 줄로 본다)
+  const none = modal.querySelector('label[for="mov-none"]') || modal.querySelector('input[name="movGft"]');
+  const ready = !!none && none.getClientRects().length > 0 && (!none.checkVisibility || none.checkVisibility({checkVisibilityCSS: true}));
+  return {open: true, apply: ap ? norm(ap.textContent) : '', close: !!cl, ready};
+}
 """
 
 # 화면에 보이는 '…원 결제하기' 버튼 글자와 최종결제금액. 딱 0원일 때만 그 버튼에 표시를 남겨요.
@@ -1961,7 +2003,9 @@ ZERO_PAY_JS = """
   const vis = e => e.getClientRects().length > 0 && !e.disabled;
   document.querySelectorAll('[data-pd-pay]').forEach(e => e.removeAttribute('data-pd-pay'));
   const b = [...document.querySelectorAll('button')].filter(x => vis(x) && /원\\s*결제하기$/.test(norm(x.textContent))).pop();
-  const m = norm(document.body.innerText).match(/최종\\s*결제\\s*금액\\s*([\\d,]+)\\s*원/);
+  // 금액은 '최종결제금액' 칸에서 먼저 읽는다 (안내문에도 '최종 결제금액'이라는 글이 있어 섞이지 않게)
+  const last = [...document.querySelectorAll('[class*="lastPayment"] strong')].filter(vis).map(e => norm(e.textContent).match(/^([\\d,]+)\\s*원$/)).filter(Boolean).pop();
+  const m = last || norm(document.body.innerText).match(/최종\\s*결제\\s*금액\\s*([\\d,]+)\\s*원/);
   const btn = b ? norm(b.textContent) : '';
   const zero = /^0원\\s*결제하기$/.test(btn) && !!m && m[1] === '0';
   if (zero) b.setAttribute('data-pd-pay', '1');
@@ -1976,9 +2020,50 @@ ALERT_TEXT_JS = """
 
 
 def close_voucher_modal(page):
+    """관람권 창을 닫습니다. 닫혔으면 True. (12/24 12:16: 창이 안 닫힌 채 남아 [결제하기]를 가려서 토스 QR도 못 보냈다)"""
+    for how in ("버튼", "화면 안에서", "Esc", "숨김"):
+        try:
+            st = page.evaluate(VOUCHER_STATE_JS)
+            if not st["open"]:
+                return True
+            if how == "버튼" and st["close"]:
+                page.locator('button[data-pd-close="1"]').click(timeout=1500)
+            elif how == "화면 안에서" and st["close"]:
+                page.evaluate("() => { const b = document.querySelector('button[data-pd-close=\"1\"]'); if (b) b.click(); }")
+            elif how == "Esc":
+                page.keyboard.press("Escape")
+            elif how == "숨김":       # 끝까지 안 닫히면 [결제하기]를 가리지 않게만 한다
+                page.evaluate("() => document.querySelectorAll('.cgv-modal.active').forEach(m => {"
+                              " if (m.querySelector('input[name=\"movGft\"]')) m.classList.remove('active'); })")
+            end = time.time() + 1.0
+            while time.time() < end and page.evaluate(VOUCHER_STATE_JS)["open"]:
+                page.wait_for_timeout(80)
+        except Exception:
+            pass
     try:
-        page.locator(".cgv-modal button.btn-close").last.click(timeout=2000)
-        page.wait_for_timeout(200)
+        return not page.evaluate(VOUCHER_STATE_JS)["open"]
+    except Exception:
+        return False
+
+
+def voucher_note(items):
+    im = [x for x in items if x["imax"]]
+    return (f"IMAX 관람권 {len(im)}장(고른 것 {sum(1 for x in im if x['checked'])}, 잠긴 것 {sum(1 for x in im if x['disabled'])})"
+            f", 다른 관람권 {len(items) - len(im)}장")
+
+
+def dump_voucher(page):
+    """관람권 창이 예상과 다를 때 그 창만 화면기록에 남깁니다 (관람권 번호는 가림)."""
+    import os
+    try:
+        html = page.evaluate("() => {" + VOUCHER_MODAL_JS + " const m = vmodal(); return m ? m.outerHTML : ''; }")
+        if not html:
+            return
+        os.makedirs("화면기록", exist_ok=True)
+        path = os.path.join("화면기록", f"CGV_{datetime.datetime.now():%Y%m%d_%H%M%S}_관람권창.html")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(re.sub(r"\d{9,}", "(번호)", html)[:300_000])
+        print(f"[{now()}] (확인용) 관람권 창을 남겼어요 → {path}")
     except Exception:
         pass
 
@@ -1992,14 +2077,26 @@ def pay_with_voucher(page, n):
         page.locator("button", has_text=VOUCHER_OPEN_TEXT).first.click(timeout=5000)
     except Exception:
         return None, "[CGV영화관람권/기프트콘] 버튼을 못 찾았어요"
-    items, end = [], time.time() + 6
-    while time.time() < end:
+    t0, items, ok, first, ready_t = time.time(), [], [], "", None
+    # 쓸 수 있는 n장이 보일 때까지 읽는다 (창이 뜨는 순간엔 덜 준비돼 있을 수 있다).
+    # 목록이 눈에 보인 뒤 3초가 지나도 모자라면 정말 없는 것으로 본다 (관람권이 없을 때 토스 QR이 너무 늦어지지 않게). 길어도 8초.
+    while time.time() - t0 < 8:
         items = [x for x in page.evaluate(VOUCHER_LIST_JS) if x["vis"]]
-        if items:
+        ok = [x for x in items if x["imax"] and (x["checked"] or not x["disabled"])]
+        if items and not first:
+            first = f"{time.time() - t0:.1f}초에 {voucher_note(items)}"
+        if len(ok) >= n:
+            break
+        if ready_t is None and page.evaluate(VOUCHER_STATE_JS)["ready"]:
+            ready_t = time.time()
+        if ready_t and time.time() - ready_t > 3:
             break
         page.wait_for_timeout(100)
-    ok = [x for x in items if x["imax"] and (x["checked"] or not x["disabled"])]
+    note = voucher_note(items)
+    print(f"[{now()}] (확인용) 관람권 창을 연 지 {time.time() - t0:.1f}초: {note}"
+          + (f" (처음 보인 건 {first})" if first and not first.endswith(note) else ""))
     if len(ok) < n:
+        dump_voucher(page)
         close_voucher_modal(page)
         return None, f"쓸 수 있는 IMAX 영화관람권이 {len(ok)}장이에요 (필요 {n}장)"
     if any(x["checked"] and not x["imax"] for x in items):
@@ -2019,17 +2116,29 @@ def pay_with_voucher(page, n):
             page.wait_for_timeout(80)
     on = [y for y in page.evaluate(VOUCHER_LIST_JS) if y["checked"]]
     if len(on) != n or not all(y["imax"] for y in on):
+        dump_voucher(page)
         close_voucher_modal(page)
         return None, f"관람권을 {n}장 고르지 못했어요 ({len(on)}장)"
-    page.locator(".cgv-modal button", has_text="적용하기").last.click(timeout=4000)
+    st = page.evaluate(VOUCHER_STATE_JS)
+    if not st["apply"]:
+        dump_voucher(page)
+        close_voucher_modal(page)
+        return None, "관람권 창에서 [적용하기] 버튼을 못 찾았어요"
+    page.locator('button[data-pd-apply="1"]').click(timeout=4000)       # 관람권 창 안의 버튼만 (닫힌 다른 창에도 [적용하기]가 있다)
+    print(f"[{now()}] IMAX 영화관람권 {n}장을 고르고 [{st['apply']}]를 눌렀어요")
     st, end = {}, time.time() + 6
     while time.time() < end:
         st = page.evaluate(ZERO_PAY_JS)
-        if st["zero"] and not page.evaluate(VOUCHER_LIST_JS):
+        if st["zero"] and not page.evaluate(VOUCHER_STATE_JS)["open"]:
             break
         page.wait_for_timeout(100)
     if not st.get("zero"):
         return None, f"관람권을 적용했는데 0원이 아니에요 (최종결제금액 {st.get('total') or '?'}원 · 버튼 '{st.get('btn')}')"
+    return finish_zero_pay(page, n)
+
+
+def finish_zero_pay(page, n):
+    """관람권이 적용돼 최종 0원인 결제 화면에서 약관에 동의하고 [0원 결제하기]를 딱 한 번 누릅니다."""
     res = page.evaluate(AGREE_ALL_JS)
     page.wait_for_timeout(300)
     if not page.evaluate("() => !!document.getElementById('chkAll')?.checked"):
@@ -2098,7 +2207,19 @@ def pay_with_toss(page, reason, seat_line, n=None):
         except Exception as e:      # [0원 결제하기]를 누르기 전에만 여기로 와요 (누른 뒤는 안에서 다 받음)
             how, why = None, f"관람권 화면이 예상과 달랐어요 ({e.__class__.__name__}: {str(e)[:80]})"
             dump_debug(page, "voucher")
-            close_voucher_modal(page)
+            dump_voucher(page)
+        if how is None:
+            # 관람권 창이 남아 있으면 [결제하기]를 가린다 → 꼭 닫고, 관람권이 이미 적용돼 0원이면 0원 결제로 마무리한다
+            closed = close_voucher_modal(page)
+            if not closed:
+                print(f"[{now()}] 관람권 창이 닫히지 않았어요")
+            try:
+                if closed and page.evaluate(ZERO_PAY_JS)["zero"]:
+                    print(f"[{now()}] 관람권은 적용돼 최종 0원이에요 ({why}) → 0원 결제로 마무리해요")
+                    how, why2 = finish_zero_pay(page, n)
+                    why = why2 if how else f"{why} / {why2}"
+            except Exception as e:
+                print(f"[{now()}] 0원 결제 마무리 실패: {str(e)[:100]}")
         if how == "paid":
             return "paid"
         if how == "check":
@@ -2132,7 +2253,12 @@ def pay_with_toss(page, reason, seat_line, n=None):
     pay_btn = page.locator("button", has_text=re.compile(r"원\s*결제하기")).last
     pay_btn.scroll_into_view_if_needed(timeout=5000)
     before_pages = set(page.context.pages)
-    pay_btn.click(timeout=5000)
+    try:
+        pay_btn.click(timeout=5000)
+    except Exception as e:                 # 12/24 12:16: 남아 있던 관람권 창이 버튼을 가려 5초 뒤 실패했다
+        print(f"[{now()}] [결제하기]가 안 눌려요 ({str(e)[:60]}) → 가리는 창을 닫고 한 번 더 눌러요")
+        close_voucher_modal(page)
+        pay_btn.click(timeout=4000)
 
     # 11) 토스 QR 화면 찾기 (같은 탭으로 넘어가거나 새 창으로 열림)
     toss = None
@@ -3847,8 +3973,10 @@ def main(chosen=None, jobs=None):
                         elif key not in st["groups"]:
                             st["groups"][key] = hold_groups(seats, SEATS_N)
                         free_locs = {sx["loc"] for sx in ok}
-                        for sg in [sg for sg in tried if sg[0] == key and not free_locs.issuperset(sg[1])]:
-                            del tried[sg]           # 자리가 한 번 사라졌으면 다음에 다시 풀릴 때는 새로 시도한다
+                        gone_sig = st.setdefault("gone_sig", set())
+                        for sg in [sg for sg in gone_sig if sg[0] == key and not free_locs.issuperset(sg[1])]:
+                            gone_sig.discard(sg)    # '이미 예매 중'으로 거절된 자리가 한 번 사라졌으면, 다시 풀릴 때 새로 시도한다
+                            tried.pop(sg, None)     # (결제 단계 실패는 예전처럼 같은 자리 3번까지만)
                         # 12/20: 결제 중(04 진행)인 자리를 적어 두고, 풀리면 조건 맞는 자리가 되면 그 시각에 이 날짜를 더 자주 본다
                         try:
                             t_seat = time.time()
@@ -4099,7 +4227,9 @@ def main(chosen=None, jobs=None):
                         telegram(f"✋ 놓쳤어요 ({when}): {str(e)[:200]} 감시는 계속해요.")   # 사용자 요청(12/9): 놓친 것도 알림
                         seat_cache.pop(key, None)
                         recheck.add(key)
-                        if not isinstance(e, SeatGone):      # 감시 화면 그대로면 새로 열지 않는다 (12/24 10:36엔 여기까지 7초 비었음)
+                        if isinstance(e, SeatGone):
+                            st.setdefault("gone_sig", set()).add(sig)
+                        else:                                # 감시 화면 그대로면 새로 열지 않는다 (12/24 10:36엔 여기까지 7초 비었음)
                             back_to_watch()
                     except LoggedOut:
                         raise
