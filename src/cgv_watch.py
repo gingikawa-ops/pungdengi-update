@@ -537,12 +537,36 @@ CUR = {"site": None, "date": None}   # 지금 화면에 떠 있는 극장·날�
 BASE = "https://cgv.co.kr"
 CINEMA_URL = BASE + "/cnm/movieBook/cinema"
 
+# 12/24 10:36:01 24일 13:10 F17·F18: 좌석표에선 빈자리였는데 95ms 뒤 잡기 요청의 답은 "이미 다른 고객이 예매 중"이었다.
+# → hold를 넘기면 좌석표를 풀자마자, 파이썬으로 돌아가기 전에 크롬 안에서 바로 잡기 요청을 보낸다 (요청 수는 그대로).
+#   hold.groups: 원하는 연석(좌석 위치 번호 묶음)을 좋은 순서로 적은 목록. 고르는 규칙은 hold_groups(파이썬)가 정하고 여기선 비었는지만 본다.
 SEAT_JS = """
-async ({site, d, scns, seq}) => {
+async ({site, d, scns, seq, hold}) => {
+  const t0 = performance.now();
   const r = await fetch(`/api/v1/booking/searchIfSeatData?coCd=A420&siteNo=${site}&scnYmd=${d}&scnsNo=${scns}&scnSseq=${seq}`,
                         {credentials: 'include', signal: AbortSignal.timeout(8000)});
   const text = await r.text();
+  const t1 = performance.now();
   const j = JSON.parse(text);
+  const wheel = x => x.seatSalfrmCd === '04' || /장애|휠체어/.test(String(x.stkndNm) + String(x.seatSalfrmNm || ''));
+  let sent = null;
+  if (hold) {
+    const all = j.data.items[0].seats, by = new Map(all.map(x => [x.seatLocNo, x]));
+    const free = x => !!x && x.seatStusCd === '00' && x.seatSaleYn === 'Y' && !wheel(x) && x.sbordNo && x.seatAreaNo && x.szoneNo;
+    const g = by.size === all.length && hold.groups.find(g => g.every(l => free(by.get(l))));
+    if (g) {
+      const t2 = performance.now();
+      const body = {...hold.body, seatPrmpDataList: g.map(l => by.get(l)).map(x => ({
+        seatRowNm: x.seatRowNm, seatNo: String(x.seatNo), seatLocNo: x.seatLocNo,
+        sbordNo: x.sbordNo, seatAreaNo: x.seatAreaNo, szoneNo: x.szoneNo}))};
+      const done = (o) => ({locs: g, map_ms: Math.round(t1 - t0), gap_ms: Math.round(t2 - t1), ms: Math.round(performance.now() - t2), ...o});
+      sent = fetch('/api/v1/content/seatTemp/seatTempPrmp', {
+          method: 'POST', credentials: 'include', headers: {'accept': 'application/json', 'content-type': 'application/json'},
+          body: JSON.stringify(body)})
+        .then(async r => done({status: r.status, text: await r.text()}))
+        .catch(e => done({status: 0, text: String(e)}));
+    }
+  }
   // 바로 잡기용: 이 회차의 마지막 좌석 응답 원문을 창 안에 둔다 (잡은 뒤 화면을 이어 갈 때만 꺼내 씀, 최근 12개)
   const keep = window.__pdSeatRaw || (window.__pdSeatRaw = new Map());
   const k = d + '_' + scns + '_' + seq;
@@ -552,15 +576,16 @@ async ({site, d, scns, seq}) => {
   // 12/23: 좌석 600여 개를 객체로 돌려주면 Playwright가 값 하나하나를 포장해 옮기느라 0.07~0.2초가 더 걸렸다
   // (실제 크롬으로 잼: 같은 응답에 객체 91ms·느릴 땐 205ms, 글 22ms). 자리를 본 뒤 잡기 요청 직전 단계라 글(JSON)로 돌려주고
   // 파이썬에서 푼다. 값이 없는 칸은 예전처럼 None이 되게 null로 채운다.
-  return JSON.stringify(j.data.items[0].seats.map(x => ({
+  const seats = j.data.items[0].seats.map(x => ({
     sb: x.sbordNo, area: x.seatAreaNo, zone: x.szoneNo, no_s: String(x.seatNo),
     row: x.seatRowNm, no: +x.seatNo, loc: x.seatLocNo,
     kind: x.stkndCd, stus: x.seatStusCd, sale: x.seatSaleYn, stnm: x.seatStusNm,
     lp: x.leftPwayYn, rp: x.rghtPwayYn,
     // 12/21: 결제 중(04) 자리에 임시 예매 번호 같은 게 딸려 오는지 알아 두려고 (확인용 기록에만 씀)
     raw4: x.seatStusCd === '04' ? {atkt: x.movAtktNo, sal: x.salNo, resv: x.resvSchdNo, ord: x.ordNo, trmn: x.trmnNo} : undefined,
-    wheel: x.seatSalfrmCd === '04' || /장애|휠체어/.test(String(x.stkndNm) + String(x.seatSalfrmNm || ''))
-  })), (k, v) => v === undefined ? null : v);
+    wheel: wheel(x)
+  }));
+  return JSON.stringify({seats, held: await sent}, (k, v) => v === undefined ? null : v);
 }
 """
 
@@ -1012,6 +1037,12 @@ def pick_seats(seats, n=SEATS_N, prime_only=False):
         update_center_info(seats)
     ok = [s for s in seats
           if s["stus"] == "00" and s["sale"] == "Y" and not is_wheel(s) and s["loc"] not in EXCLUDE_LOCS]
+    groups = seat_groups(ok, n)
+    return (min(groups, key=seat_score) if groups else None), ok
+
+
+def seat_groups(ok, n):
+    """ok(빈 좌석들) 안에서 조건에 맞는 n연석을 모두 모읍니다."""
     by_row = {}
     for s in ok:
         if s["row"] not in ROW_PRIORITY or not CENTER_INFO.get(s["row"]):
@@ -1029,7 +1060,14 @@ def pick_seats(seats, n=SEATS_N, prime_only=False):
             if any(g[i].get("rp") == "Y" or g[i + 1].get("lp") == "Y" for i in range(n - 1)):
                 continue
             groups.append(g)
-    return (min(groups, key=seat_score) if groups else None), ok
+    return groups
+
+
+def hold_groups(seats, n):
+    """이 관에서 원하는 n연석 전부를 좋은 순서로 (좌석이 다 비었다고 보고). 좌석표를 받자마자 크롬 안에서 고를 때 쓴다.
+    pick_seats와 같은 규칙·같은 순서라 고르는 자리가 같다."""
+    ok = [s for s in seats if not is_wheel(s) and s["loc"] not in EXCLUDE_LOCS]
+    return [tuple(s["loc"] for s in g) for g in sorted(seat_groups(ok, n), key=seat_score)]
 
 
 # ----------------------------- 로그인 -----------------------------
@@ -1057,6 +1095,11 @@ class DateNotOpen(Exception):
 
 class SeatTaken(Exception):
     """다른 사람이 먼저 잡은 자리 (CGV '이미 다른 고객이 예매 중' 안내)"""
+    pass
+
+
+class SeatGone(SeatTaken):
+    """잡기 요청에 CGV가 '이미 다른 고객이 예매 중'이라고 답함. 감시 화면을 아직 떠나지 않았으니 화면을 새로 열 필요도 없다."""
     pass
 
 
@@ -2528,8 +2571,29 @@ def watch_cust(page):
         pass
 
 
+PRE_HELD = [None]        # 좌석표를 받자마자 크롬 안에서 보낸 잡기 요청의 답 (SEAT_JS의 held)
+
+
+def hold_body(show):
+    """잡기 요청에서 좌석을 뺀 나머지"""
+    return {"coCd": "A420", "bymd": "", "mbltNo": "", "siteNo": THEATERS[0]["site_no"], "scnYmd": show["scnYmd"],
+            "scnsNo": show["scnsNo"], "scnSseq": str(show["scnSseq"]), "movAtktNo": "", "custNo": CUST[0],
+            "cusgdCd": CUSGD[0], "nmbrCrtfNo": "", "smsCrtfSno": "", "sachlCd": "10", "atktChnlCd": "03",
+            "sachlTypCd": "01", "rtctlScopCd": "08"}
+
+
+def seat_gone(res):
+    """잡기 요청의 답이 '이미 다른 고객이 예매 중인 좌석'인지 (12/24 10:36 실제 답: 상태 422, statusCode -1)."""
+    try:
+        return "이미 다른 고객이 예매" in str(json.loads(res.get("text") or "").get("statusMessage"))
+    except Exception:
+        return False
+
+
 def direct_hold(page, show, seats):
-    """자리 잡기 요청을 바로 한 번 보냅니다. 잡혔으면 True (HELD에 적어 둠), 아니면 False (화면으로 진행)."""
+    """자리 잡기 요청을 바로 한 번 보냅니다. 잡혔으면 True (HELD에 적어 둠), 아니면 False (화면으로 진행).
+    이미 남이 잡은 자리라고 하면 SeatGone (화면으로 다시 해도 같은 답이라 바로 감시로 돌아간다)."""
+    pre, PRE_HELD[0] = PRE_HELD[0], None
     if not DIRECT_HOLD or DIRECT_OFF[0]:
         return False
     if not CUST[0]:
@@ -2540,16 +2604,16 @@ def direct_hold(page, show, seats):
     if not CUST[0] or any(not s.get(k) for s in seats for k in ("sb", "area", "zone", "no_s", "row", "loc")):
         print(f"[{now()}] ⚡ (바로 잡기) 건너뜀: {'회원 번호를 아직 못 읽음' if not CUST[0] else '좌석 값이 모자람'} → 화면으로 해요")
         return False
-    site = THEATERS[0]["site_no"]
-    body = {"coCd": "A420", "bymd": "", "mbltNo": "", "siteNo": site, "scnYmd": show["scnYmd"],
-            "scnsNo": show["scnsNo"], "scnSseq": str(show["scnSseq"]), "movAtktNo": "", "custNo": CUST[0],
-            "cusgdCd": CUSGD[0], "nmbrCrtfNo": "", "smsCrtfSno": "", "sachlCd": "10", "atktChnlCd": "03",
-            "sachlTypCd": "01", "rtctlScopCd": "08",
+    body = {**hold_body(show),
             "seatPrmpDataList": [{"seatRowNm": s["row"], "seatNo": s["no_s"], "seatLocNo": s["loc"],
                                   "sbordNo": s["sb"], "seatAreaNo": s["area"], "szoneNo": s["zone"]} for s in seats]}
     names = ", ".join(seat_name(s) for s in seats)
     try:
-        res = page.evaluate(HOLD_JS, body)
+        if pre and pre["sig"] == ((show["scnYmd"], show["scnSseq"]), tuple(s["loc"] for s in seats)):   # 회차까지 같아야 그 답
+            res = pre
+            print(f"[{now()}] ⚡ (바로 잡기) {names}: 좌석표({pre.get('map_ms')}ms)를 받고 {pre.get('gap_ms')}ms 만에 크롬 안에서 보냈어요")
+        else:
+            res = page.evaluate(HOLD_JS, body)
         if login_refused(res):
             LOGIN_BAD[0] = True
             print(f"[{now()}] ⚡ (바로 잡기) CGV가 로그인을 안 받아 줬어요 ({res.get('ms')}ms, 상태 {res.get('status')}) → CGV 화면 방식으로 한 번 더 보내요")
@@ -2562,6 +2626,9 @@ def direct_hold(page, show, seats):
         print(f"[{now()}] ⚡ (바로 잡기) {names} → 요청 실패 ({str(e)[:80]}) → 화면으로 해요")
         return False
     got = {x.get("seatLocNo") for x in data.get("reservedSeatDataList") or []}
+    if seat_gone(res):
+        print(f"[{now()}] ⚡ (바로 잡기) {names} → 남이 먼저 잡았어요 ({res.get('ms')}ms, 상태 {res.get('status')}) → 바로 감시로 돌아가요")
+        raise SeatGone(f"{names} 자리는 CGV에 요청이 닿았을 때 이미 다른 사람이 예매 중이었어요.")
     if str(data.get("resultCode")) != "0" or not data.get("movAtktNo") or got != {s["loc"] for s in seats}:
         print(f"[{now()}] ⚡ (바로 잡기) {names} → 안 잡힘 ({res.get('ms')}ms, 상태 {res.get('status')}, "
               f"답: {hide_private(res.get('text') or '')[:200]}) → 화면으로 해요")
@@ -3751,9 +3818,16 @@ def main(chosen=None, jobs=None):
                         seat_cache.pop(key, None)
                         try:
                             t_sq = time.time()
-                            seats = json.loads(page.evaluate(SEAT_JS, {"site": site, "d": d,
-                                                                       "scns": x["scnsNo"], "seq": x["scnSseq"]}))
-                            lat["좌석표"].append(time.time() - t_sq)
+                            # 방금 '이미 예매 중'이라던 자리는 뒤로 (좌석표에 잠깐 더 빈자리로 남아 있으면 다른 연석부터)
+                            groups = sorted((g for g in st.setdefault("groups", {}).get(key) or () if tried.get((key, g), 0) < MAX_TRIES),
+                                            key=lambda g: tried.get((key, g), 0))
+                            fast = bool(groups and DIRECT_HOLD and not DIRECT_OFF[0] and CUST[0] and not relogin.on)
+                            PRE_HELD[0] = None
+                            got = json.loads(page.evaluate(SEAT_JS, {
+                                "site": site, "d": d, "scns": x["scnsNo"], "seq": x["scnSseq"],
+                                "hold": {"groups": groups, "body": hold_body(x)} if fast else None}))
+                            seats, held = got["seats"], got.get("held")
+                            lat["좌석표"].append(time.time() - t_sq - (held["ms"] / 1000 if held else 0))
                         except Exception:
                             # 좌석표를 못 받았으면 다음 차례에 꼭 다시 받는다. 예전엔 남은 수만 새 값으로 남아 '그대로'로 보고
                             # 최대 1~2분(FULL_RECHECK_EVERY) 동안 풀린 자리를 안 봤다 (12/23)
@@ -3766,6 +3840,15 @@ def main(chosen=None, jobs=None):
                         if not CENTER_INFO:
                             update_center_info(seats)
                         pick, ok = pick_seats(seats, SEATS_N)
+                        if held:                    # 크롬이 이미 잡기 요청을 보냈다 → 꼭 그 자리로 이어 간다
+                            by_loc = {sx["loc"]: sx for sx in seats}
+                            pick = [by_loc[lc] for lc in held["locs"]]
+                            PRE_HELD[0] = {**held, "sig": (key, tuple(held["locs"]))}
+                        elif key not in st["groups"]:
+                            st["groups"][key] = hold_groups(seats, SEATS_N)
+                        free_locs = {sx["loc"] for sx in ok}
+                        for sg in [sg for sg in tried if sg[0] == key and not free_locs.issuperset(sg[1])]:
+                            del tried[sg]           # 자리가 한 번 사라졌으면 다음에 다시 풀릴 때는 새로 시도한다
                         # 12/20: 결제 중(04 진행)인 자리를 적어 두고, 풀리면 조건 맞는 자리가 되면 그 시각에 이 날짜를 더 자주 본다
                         try:
                             t_seat = time.time()
@@ -3955,6 +4038,8 @@ def main(chosen=None, jobs=None):
                             back_to_watch()
 
                 candidates = [c for c in candidates if tried.get(c[3], 0) < MAX_TRIES]
+                if PRE_HELD[0]:                     # 이미 잡기 요청을 보낸 자리부터
+                    candidates = [c for c in candidates if c[3] == PRE_HELD[0]["sig"]] or candidates
                 if candidates:
                     _, show, pick, sig, all_seats = min(candidates, key=lambda c: c[0])
                     key = sig[0]
@@ -4014,7 +4099,8 @@ def main(chosen=None, jobs=None):
                         telegram(f"✋ 놓쳤어요 ({when}): {str(e)[:200]} 감시는 계속해요.")   # 사용자 요청(12/9): 놓친 것도 알림
                         seat_cache.pop(key, None)
                         recheck.add(key)
-                        back_to_watch()
+                        if not isinstance(e, SeatGone):      # 감시 화면 그대로면 새로 열지 않는다 (12/24 10:36엔 여기까지 7초 비었음)
+                            back_to_watch()
                     except LoggedOut:
                         raise
                     except Exception as e:
