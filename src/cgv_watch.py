@@ -92,7 +92,9 @@ FULL_RECHECK_EVERY = 30          # 날짜마다 이 횟수만큼 볼 때마다 �
 PRIO_DATES_N = 0                 # 12/10 가원 님: 모든 날짜를 똑같이 (0). 날짜가 많을 때 앞쪽 날짜 이만큼은 매번, 나머지는 두 번에 한 번씩 확인
                                  # (날짜 버튼 누르는 간격·횟수는 그대로라 요청 수는 같다. 0이면 모든 날짜를 똑같이)
                                  # 2026-12-09: 날짜 6개면 한 바퀴 4.5초 → 앞 2개는 3초마다, 나머지는 6초마다
+REST_KEEP_LOGIN = True           # 쉬는 시간에도 로그인 표가 끝나면(30분마다) 새로 받아 둠. False 면 예전처럼 쉬는 시간이 끝난 뒤에 한 번
 LOGIN_CHECK_SEC = 300            # 이 시간(초)마다 CGV가 지금 로그인을 받아 주는지 물어봄 (12/24 06:10: 쿠키는 있는데 로그인이 안 통해 I24·I25를 놓침)
+REST_WARM_SEC = 25                # 쉬는 시간이 끝나기 이만큼(초) 전에 화면을 미리 새로 열어 둔다 (끝나는 순간 바로 첫 조회가 나가게)
 RELOAD_PAGE_EVERY_MIN = 20       # 이 시간(분)마다 극장별 예매 화면을 새로 열기
 SUBTITLE_FILTER = None           # None = 상관없음, "자막" 또는 "더빙"
 WHEEL_SALFRM = "04"              # 좌석 데이터에서 장애인석 판매형태 코드
@@ -1013,6 +1015,18 @@ def in_rest(t=None):
     return lo <= hm < hi if lo < hi else (hm >= lo or hm < hi)
 
 
+def rest_left(t=None):
+    """쉬는 시간이 끝날 때까지 남은 초 (쉬는 시간이 아니면 0)."""
+    t = t or datetime.datetime.now()
+    if not in_rest(t):
+        return 0.0
+    hi = REST_HOURS[1]
+    end = t.replace(hour=int(hi[:2]) % 24, minute=int(hi[2:]), second=0, microsecond=0)
+    if end <= t:
+        end += datetime.timedelta(days=1)
+    return (end - t).total_seconds()
+
+
 def night_skipped(hhmm):
     """새벽 회차 빼기 구간에 시작하는 회차면 True. '2530'(=다음날 01:30) 같은 표기도 처리, 23:00~06:00처럼 자정을 넘는 구간도 됨."""
     if not NIGHT_SKIP:
@@ -1348,10 +1362,12 @@ LOGIN_OK_ONCE = [False]      # 이번 실행에서 로그인 확인이 한 번�
 LOGIN_BAD = [False]          # 잡기 요청이 로그인 때문에 거절됨
 LOGIN_SAID = [None]
 LOGIN_EXP = [0.0]            # 로그인 표가 끝나는 때 (모르면 0)
+LOGIN_AT = [0.0]             # 로그인 확인을 마지막으로 한 때
 
 
 def login_check(page):
     """CGV가 지금 로그인을 받아 주는지: True 통함 / False 안 통함 / None 모름 (서버가 느리거나 답 모양이 다름)."""
+    LOGIN_AT[0] = time.time()
     try:
         r = page.evaluate(LOGIN_CHECK_JS)
     except Exception as e:
@@ -3423,6 +3439,7 @@ def main(chosen=None, jobs=None):
 
         last_click = [time.time()]             # 시작 화면이 방금 날짜를 하나 띄웠어요
         resting = [False]                      # 쉬는 시간(REST_HOURS) 안인지
+        rest_warm = [False]                    # 쉬는 시간이 끝나기 직전에 화면을 미리 새로 열어 뒀는지
         # (확인용, 12/21) CGV로 실제 나간 요청 수를 주소별로 세어 처음 10분 뒤, 그 뒤 1시간마다 적는다.
         # 요청을 더 보내지 않고 세기만 한다. 날짜 한 번 누를 때 화면이 몇 개를 보내는지 알아서 줄일 곳을 찾으려는 것.
         req_n, req_from, req_next = {}, [time.time()], [time.time() + 600]
@@ -3785,9 +3802,15 @@ def main(chosen=None, jobs=None):
                 telegram("✅ CGV에 다시 로그인했어요. 이제 자리가 나오면 바로 잡아요." if good
                          else "ℹ CGV에 다시 로그인했는데 통하는지는 확인하지 못했어요. 감시는 계속해요.")
                 return
-            if relogin.on or in_rest():             # 쉬는 시간엔 묻지 않고, 끝나면 바로 확인
+            if relogin.on:
                 return
             ended = 0 < LOGIN_EXP[0] <= time.time() and login_exp_done[0] != LOGIN_EXP[0]    # 로그인 표가 막 끝남
+            if in_rest() and not (REST_KEEP_LOGIN and (ended or login_no[0]
+                                                       or (0 < LOGIN_EXP[0] <= time.time() >= login_next[0]))):
+                # 쉬는 시간엔 5분마다 하는 확인은 쉰다. 다만 30분짜리 로그인 표가 끝나면 그때마다 새로 받아 둔다:
+                # 12/24까지는 쉬는 2시간 동안 표가 끝난 채로 있다가 06:00에야 새로 받았는데, 끝난 지 1시간 반 넘은 표를
+                # CGV가 이어 주는지는 본 적이 없다(낮에는 늘 끝나자마자 받음). 안 이어 주면 자는 사이라 보안문자를 넣을 사람이 없다.
+                return
             if LOGIN_BAD[0]:
                 LOGIN_BAD[0] = False
                 if login_check(page) is not True:
@@ -3805,7 +3828,7 @@ def main(chosen=None, jobs=None):
                 else:
                     login_no[0] = 0
                     if 0 < LOGIN_EXP[0] <= time.time():      # PC 시계가 조금 빨라 CGV에선 아직 안 끝났을 때
-                        login_next[0] = time.time() + 5
+                        login_next[0] = time.time() + (300 if in_rest() else 5)     # 쉬는 시간엔 CGV가 답을 못 해도 5분에 한 번만 다시 묻는다
             if not relogin.on and LOGIN["id"] and LOGIN["pw"] and not has_login_cookie(page):
                 # 새 로그인 표를 못 받으면 CGV 화면이 쿠키를 지우고 로그인 화면으로 보낸다 → 감시는 이어 가고 새 탭에서 로그인
                 relogin.begin("로그인이 끝났고 CGV가 이어 주지 않음")
@@ -3877,18 +3900,37 @@ def main(chosen=None, jobs=None):
                     # 쉬는 시간: 상영표·좌석을 묻지 않는다. 위의 20분마다 화면 새로 열기만 남겨 로그인이 풀리는 걸 막는다.
                     if not resting[0]:
                         resting[0] = True
+                        rest_warm[0] = False
                         print(f"\n[{now()}] 😴 쉬는 시간이에요 ({REST_HOURS[0][:2]}:{REST_HOURS[0][2:]}~{REST_HOURS[1][:2]}:{REST_HOURS[1][2:]}). "
                               f"CGV에 묻지 않고 기다렸다가 끝나면 저절로 다시 감시해요.")
-                    page.wait_for_timeout(20000)
+                    left = rest_left()
+                    if (0 < left <= REST_WARM_SEC and not rest_warm[0] and not relogin.on
+                            and not -5 < LOGIN_EXP[0] - time.time() < 15):
+                        # 12/24 06:00:12: 20초 단위로 깨어난 다음에 화면을 새로 열어서 첫 조회가 12~15초 늦게 나갔다.
+                        # → 끝나기 직전에 화면을 미리 열어 두고 끝나는 순간에 맞춰 깬다 (하던 일의 때만 당긴 것, 요청 수는 그대로)
+                        rest_warm[0] = True
+                        back_to_watch()
+                        left = rest_left()
+                    if left > REST_WARM_SEC:
+                        wait = min(20.0, left - REST_WARM_SEC)
+                    elif rest_warm[0] or relogin.on:
+                        wait = min(20.0, left + 0.02)
+                    else:
+                        wait = min(1.0, left + 0.02)        # 로그인 표가 막 끝나는 참이라 미뤘다 → 1초 뒤 다시 본다
+                    page.wait_for_timeout(int(max(50, wait * 1000)))
                     continue
                 if resting[0]:
                     resting[0] = False
                     for s_ in states:              # 쉬는 동안 바뀐 좌석을 '방금 풀림'으로 잘못 재지 않게
                         for k_ in ("prog", "gone", "free", "known", "cache", "seen_d", "full_t", "held"):   # 좌석도 처음부터 다시 받는다 (2시간 전 좌석으로 예매 시도하지 않게)
                             s_.get(k_, {}).clear()
-                    print(f"\n[{now()}] ⏰ 쉬는 시간이 끝나서 다시 감시해요.")
-                    back_to_watch()
-                    login_next[0] = 0
+                    print(f"\n[{now()}] ⏰ 쉬는 시간이 끝나서 다시 감시해요."
+                          + (" (화면은 끝나기 직전에 미리 열어 둠)" if rest_warm[0] else ""))
+                    if not rest_warm[0]:
+                        back_to_watch()
+                    rest_warm[0] = False
+                    if time.time() - LOGIN_AT[0] > 60:      # 이번 차례에 막 확인했으면 한 번 더 묻지 않는다 (첫 조회를 늦추지 않게)
+                        login_next[0] = 0
                 if st.pop("want_reload", False):
                     back_to_watch()             # 직접 물어봐서 찾은 새 날짜의 버튼을 화면에 띄운다
 
@@ -4278,8 +4320,13 @@ def main(chosen=None, jobs=None):
                                         # 12/24 깅이 "왜 취소표 잡지를 못하니": 남은 수가 그대로였으면 빈자리로 보일 틈이 없던 것이라 그렇게 적는다
                                         head = ("👀 원하는 자리가 빈자리로 나올 틈 없이 다른 사람에게 넘어갔어요 (지금 그 사람이 결제 중)"
                                                 if fr_was == fr else "👀 원하는 자리가 나왔는데 이미 다른 사람이 결제 중이에요")
+                                        # 12/24 깅이 "방금 또 놓쳤어": 늦어서 진 게 아니라 빈자리로 보인 순간이 없던 것임을 잰 값과 함께 적는다
+                                        fact = (f"\n풍뎅이가 {t_data - t_prev_d:.1f}초 전에 봤을 때까지 팔린 자리였고 남은 수도 {fr}석 그대로였어요. "
+                                                f"빈자리로 보인 순간이 없어서 잡을 수 없던 자리예요."
+                                                if fr_was == fr and t_prev_d else "")
+                                        st.setdefault("miss_t", {})[key] = t_seat
                                         telegram(f"{head}: {th['name']} {int(d[6:])}일 "
-                                                 f"{hhmm[:2]}:{hhmm[2:]} {', '.join(just)}\n결제를 안 하면 "
+                                                 f"{hhmm[:2]}:{hhmm[2:]} {', '.join(just)}{fact}\n결제를 안 하면 "
                                                  f"{f_t(max(win[0], t_seat))[:5]}~{f_t(win[1])[:5]}쯤 다시 풀릴 수 있어요. 그때 나오면 바로 잡을게요.")
                                 hot[key] = win
                             else:
@@ -4291,12 +4338,15 @@ def main(chosen=None, jobs=None):
                                 s_of = {seat_name(sx): sx.get("stus") for sx in seats}
                                 if all(s_of.get(nm) == "01" for nm in said):
                                     st["miss_said"].pop(key, None)
+                                    took = t_seat - st.get("miss_t", {}).pop(key, t_seat)
+                                    took = f"{took:.0f}초 안에 " if took >= 1 else ""       # 좌석표를 다시 본 때라 실제 결제는 이보다 빨랐을 수 있다
                                     print(f"[{now()}] (확인용) 👀로 알린 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} {', '.join(said)}: "
-                                          f"다시 풀리지 않고 '판매'로 바뀜 (잡은 사람이 결제를 마친 것)")
+                                          f"다시 풀리지 않고 {took}'판매'로 바뀜 (잡은 사람이 결제를 마친 것)")
                                     telegram(f"🔒 아까 알린 {th['name']} {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} {', '.join(said)}은(는) "
-                                             f"잡은 사람이 결제를 마쳤어요 (다시 풀리지 않음).")
+                                             f"잡은 사람이 {took}결제를 마쳤어요 (다시 풀리지 않음).")
                                 elif not any(s_of.get(nm) == "04" for nm in said):
                                     st["miss_said"].pop(key, None)       # 풀렸거나 일부만 팔림 → 따로 알리지 않는다
+                                    st.get("miss_t", {}).pop(key, None)
                         except Exception as e:
                             log_detail(f"  결제 중 자리 확인 실패: {str(e)[:120]}")
                         # 기록용: 지난번 좌석표와 견줘 새로 풀린 좌석 (요청 없음, 이미 받은 좌석표만 씀)
