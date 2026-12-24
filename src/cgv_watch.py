@@ -27,6 +27,7 @@ import datetime
 import re
 import sys
 import json
+import os
 import time
 
 import cgv_gui
@@ -1262,8 +1263,85 @@ def login_check(page):
     return res
 
 
+# 12/24 깅이 "껐다 켜려면 내가 직접 로그인을 해야 되잖아": 크롬 창을 닫으면 크롬이 '창을 닫을 때까지만 쓰는 쿠키'(CGV 로그인)를
+# 지운다. 풍뎅이의 [멈추기]로 끄면 크롬이 강제로 꺼져서 남는다(기록에서 54번 중 53번이 로그인 없이 바로 시작).
+# → 로그인 쿠키를 비밀번호와 같은 방식으로 암호화해서 이 PC에만 적어 두고, 켤 때 빠진 게 있으면 되살린다. CGV에 보내는 요청은 없다.
+LOGIN_FILE = "cgv_login.dat"
+LOGIN_KEEP_DAYS = 7
+KEEP_LOGIN = {"id": "", "next": 0.0, "last": None}      # id가 비어 있으면 적어 두지 않음 ('이 PC에 저장'이 꺼진 경우)
+
+
+def login_cookies(ctx):
+    """크롬에 있는 CGV 로그인 쿠키 (창을 닫으면 지워지는 것 + 로그인 표). Cloudflare 쿠키는 건드리지 않는다."""
+    out = []
+    for c in ctx.cookies():
+        host, name = c["domain"].lstrip("."), c["name"]
+        if ((host == "cgv.co.kr" or host.endswith(".cgv.co.kr"))
+                and (c["expires"] == -1 or name in ("accessToken", "refresh_token", "autoLogin", "autoLoginYmd"))
+                and not name.lower().startswith(("cf_", "_cf", "__cf"))):
+            out.append({k: c[k] for k in ("name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite") if k in c})
+    return sorted(out, key=lambda c: (c["domain"], c["path"], c["name"]))
+
+
+def forget_login():
+    """적어 둔 로그인을 지웁니다."""
+    KEEP_LOGIN["last"] = None
+    try:
+        os.remove(LOGIN_FILE)
+    except OSError:
+        pass
+
+
+def keep_login(ctx, gap=2):
+    """지금 로그인을 적어 둡니다. gap초에 한 번만 보고, 바뀌었을 때만 씁니다."""
+    if not KEEP_LOGIN["id"] or time.time() < KEEP_LOGIN["next"]:
+        return
+    KEEP_LOGIN["next"] = time.time() + gap
+    try:
+        cs = login_cookies(ctx)
+        if cs == KEEP_LOGIN["last"] or not any(c["name"] == "accessToken" and c["value"] for c in cs):
+            return
+        from cgv_gui import encrypt_pw
+        box = encrypt_pw(json.dumps({"id": KEEP_LOGIN["id"], "t": time.time(), "cookies": cs}))
+        with open(LOGIN_FILE + ".tmp", "w", encoding="ascii") as f:
+            f.write(box)
+        os.replace(LOGIN_FILE + ".tmp", LOGIN_FILE)      # 쓰다가 꺼져도 앞의 것이 남게
+        KEEP_LOGIN["last"] = cs
+    except Exception as e:
+        if browser_gone(e):
+            return
+        KEEP_LOGIN["next"] = time.time() + 600
+        print(f"\n[{now()}] (확인용) 로그인 적어 두기 실패: {e.__class__.__name__}")
+
+
+def revive_login(ctx, login_id=None):
+    """켤 때 크롬에 빠진 로그인 쿠키가 있으면 적어 둔 것을 되살립니다. CGV 화면을 열기 전에 불러야 합니다
+    (로그인 쿠키가 반만 있으면 CGV 화면이 나머지까지 지우는 것으로 보인다). 되살린 로그인이 통하는지는 ensure_login이 CGV에 확인한다."""
+    try:
+        with open(LOGIN_FILE, encoding="ascii") as f:
+            enc = f.read()
+        from cgv_gui import decrypt_pw
+        box = json.loads(decrypt_pw(enc) or "{}")
+        if (not box.get("cookies") or (login_id is not None and box["id"] != login_id)
+                or time.time() - box["t"] > LOGIN_KEEP_DAYS * 86400):
+            return ""
+        key = lambda c: (c["domain"], c["path"], c["name"])      # noqa: E731
+        have = {key(c) for c in login_cookies(ctx)}
+        lost = [c for c in box["cookies"] if key(c) not in have]
+        if lost:
+            ctx.add_cookies(box["cookies"])
+            print(f"[{now()}] 🔑 지난번 로그인을 되살렸어요 ({datetime.datetime.fromtimestamp(box['t']):%m/%d %H:%M}에 적어 둔 것). CGV가 받아 주는지 확인해요.")
+        return box["id"]
+    except FileNotFoundError:
+        return ""
+    except Exception as e:
+        print(f"[{now()}] (확인용) 지난번 로그인 되살리기 실패: {e.__class__.__name__}")
+        return ""
+
+
 def drop_login(page):
     """안 통하는 로그인 쿠키를 지워서 로그인 화면이 새로 뜨게 합니다."""
+    forget_login()
     try:
         page.context.clear_cookies(name="accessToken")
     except Exception:          # 옛 Playwright엔 name이 없음 → CGV 화면이 로그아웃할 때와 같은 방식으로
@@ -2924,11 +3002,13 @@ def query(job):
     with sync_playwright() as p:
         ctx, page = launch(p)
         try:
+            KEEP_LOGIN["id"] = revive_login(ctx)      # 적어 둔 로그인이 있을 때만 (여기서도 크롬을 닫으면 로그인이 지워진다)
             safe_goto(page, CINEMA_URL)
             if job["mode"] == "seatmap":
                 return cgv_gui.seat_map(page, job["site_no"], job["screen"])
             return cgv_gui.catalog(page, job.get("site_no"))
         finally:
+            keep_login(ctx, 0)
             ctx.close()
 
 
@@ -2959,6 +3039,11 @@ def main(chosen=None, jobs=None):
         ctx, page = launch(p)
         watch_cust(page)
         ctx.on("close", lambda *_: BROWSER_CLOSED.__setitem__("v", True))
+        if chosen.get("save_login") and chosen.get("login_id"):
+            KEEP_LOGIN["id"] = chosen["login_id"]
+            revive_login(ctx, chosen["login_id"])
+        else:
+            forget_login()
         safe_goto(page, CINEMA_URL)
         jobs = jobs or [chosen]
         for s in jobs[1:]:
@@ -3276,10 +3361,14 @@ def main(chosen=None, jobs=None):
 
         def watch_login():
             """로그인이 통하는지 LOGIN_CHECK_SEC마다 확인하고, 안 통하면 감시를 이어 가면서 새 탭에서 다시 로그인하게 한다."""
+            if not relogin.on:
+                keep_login(page.context)
             if relogin.tick():
                 LOGIN_BAD[0], login_no[0], CUST[0] = False, 0, None
                 watch_cust(page)
                 back_to_watch()
+                if relogin.on:                 # 새로 로그인했는데도 화면이 로그인을 모름 → 로그인 화면을 다시 띄움
+                    return
                 for s_ in states:              # 로그인이 안 통하는 동안 나온 자리가 아직 있으면 바로 잡게
                     for k_ in ("tried", "known", "cache"):
                         s_[k_].clear()
@@ -3315,13 +3404,34 @@ def main(chosen=None, jobs=None):
                 relogin.begin("로그인이 끝났고 CGV가 이어 주지 않음")
                 back_to_watch()
 
+        view_bad = [0]
+
         def back_to_watch():
             nonlocal page_opened_at
+            if not relogin.on and not open_cinema_page(page):
+                # 12/24 09:40:13 로그인 표가 끝나는 순간에 화면을 새로 열어 로그인 표시만 안 보였는데 '로그인이 풀렸다'고 잘못 알렸다
+                # (2초 뒤엔 통함). → CGV에 물어보고 화면을 한 번 더 열어 본 다음에 판단한다.
+                if page_blocked(page):
+                    raise Blocked("극장별 예매 화면에 이용 제한 표시")
+                print(f"\n[{now()}] (확인용) 새로 연 화면에 로그인 표시가 안 보여서 한 번 더 확인해요")
+                ok = login_check(page)
+                if has_login_cookie(page) and open_cinema_page(page):
+                    print(f"[{now()}] (확인용) 로그인은 그대로예요. 감시를 이어 가요.")
+                elif ok is not False and has_login_cookie(page) and view_bad[0] < 3:
+                    # CGV가 로그인을 받아 주거나(통함) 느려서 답을 못 함(모름): 로그인을 지우지 않고 감시를 이어 가며 1분 뒤 다시 연다
+                    view_bad[0] += 1
+                    print(f"[{now()}] (확인용) 화면에 로그인 표시가 아직 안 보여요 ({view_bad[0]}번째). 감시는 이어 가고 1분 뒤 다시 열어 볼게요.")
+                    page_opened_at = time.time() - RELOAD_PAGE_EVERY_MIN * 60 + 60
+                    last_click[0] = time.time()
+                    return
+                elif LOGIN["id"] and LOGIN["pw"]:
+                    relogin.begin("화면에서도 로그인이 안 보임")
+                else:
+                    raise LoggedOut()
+            view_bad[0] = 0
             if relogin.on:                      # 다시 로그인하는 중: 로그인 없이 화면만 열어 두고 감시는 계속
                 safe_goto(page, CINEMA_URL)
                 CUR["site"] = CUR["date"] = None
-            elif not open_cinema_page(page):
-                raise LoggedOut()
             page_opened_at = time.time()
             last_click[0] = time.time()          # 화면을 새로 열면서 날짜를 하나 눌렀어요
 
@@ -3350,9 +3460,10 @@ def main(chosen=None, jobs=None):
                 tried.clear()
                 st["reset"] = time.time()
             try:
-                if not relogin.on and time.time() - page_opened_at > RELOAD_PAGE_EVERY_MIN * 60:
+                watch_login()                 # 로그인 표가 끝났으면 화면을 새로 열기 전에 먼저 새로 받는다
+                if (not relogin.on and time.time() - page_opened_at > RELOAD_PAGE_EVERY_MIN * 60
+                        and not -5 < LOGIN_EXP[0] - time.time() < 15):      # 여는 도중에 로그인 표가 끝나지 않게 잠깐 미룬다
                     back_to_watch()
-                watch_login()
                 report_req()
                 hold_ready()
                 if in_rest():
