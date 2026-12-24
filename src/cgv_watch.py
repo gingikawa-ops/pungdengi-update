@@ -215,8 +215,16 @@ def favor_order(rot, near, past=()):
 QUICK_ON = True        # 12/23 깅이 "속도 보완": 남은 수를 그 관 회차만 오는 작은 요청(searchAtktAdncSeatInfo)으로 묻는다. 배포판에서는 끔.
                        # 회사 PC 실측으로 상영표(극장 전체 회차, 195KB)가 0.36초로 가장 느렸다(좌석표 0.16초). 작은 요청은 CGV 화면이
                        # 회차를 고를 때 보내는 것과 같은 주소·값(12/18 예매요청기록)이고 응답은 3KB쯤. 상영표 대신 보내므로 요청 수는 그대로.
-QUICK_PER_FULL = 3     # 작은 요청 3번에 상영표 1번 (상영표에만 있는 '결제 중 수'·새 회차 확인용)
+QUICK_PER_FULL = 3     # 작은 요청 3번에 상영표 1번 ('결제 중 수'·새 회차 확인용. 아래 QUICK_HELD가 확인되면 QUICK_PER_FULL_HELD)
 QUICK_NEED = 3         # 회차마다 상영표와 이만큼 견줘 차이가 늘 같을 때만 믿는다
+QUICK_HELD = True      # 12/24 깅이 "원문 하나하나 뜯어서 보완": 작은 요청의 답에는 그 관 회차의 상영표 줄이 통째로 딸려 온다
+                       # (data.atktNewScnSseqList.data: frSeatCnt·frtmpSeatCnt·mvSeatCnt까지. 12/23~24 원문 8쌍에서 상영표와 같은 값).
+                       # 상영표와 견줘 늘 같으면 '결제 중 수'도 작은 요청에서 읽고, 느린 상영표(0.37초·작은 요청 0.10초)는
+                       # QUICK_PER_FULL_HELD번에 한 번만 묻는다. 차례마다 요청 하나인 건 그대로라 요청 수는 같다.
+QUICK_PER_FULL_HELD = 19     # 위가 확인된 날짜는 작은 요청 19번에 상영표 1번
+QUICK_HELD_NEED = 6          # 상영표와 이만큼 견줘 90% 이상 같을 때만 믿는다
+QUICK_HELD_FETCH_MAX = 12    # 작은 요청으로 알아챈 '숨은 잡기' 때문에 좌석표를 다시 받은 게 10분에 이만큼을 넘으면
+                             # 값이 흔들리는 것으로 보고 예전 방식(상영표로만 결제 중 수 보기)으로 돌아간다 (평소엔 1시간에 1~3번)
 
 PRE_SEAT = True        # 12/24 깅이 "잡는 과정에서 더 단축": 남은 수가 바뀐 걸 크롬이 답을 받는 그 자리에서 알아채 그 회차 좌석표를
                        # 먼저 청한다. 예전엔 답이 파이썬으로 넘어와 풀린 뒤에야 좌석표를 청했다(진짜 크롬으로 잰 값: 작은 요청 7ms·
@@ -251,6 +259,10 @@ class QuickCount:
         self.diff = {}                # 회차 → {차이: 횟수}
         self.t_full, self.t_quick = [], []
         self.fail = self.stale = self.fresh = 0
+        self.ext = {}                 # 마지막 작은 요청에 딸려 온 회차 → (frtmpSeatCnt, mvSeatCnt) (QUICK_HELD)
+        self.held_cmp = [0, 0]        # 그 값이 다음 상영표와 [같았던 횟수, 달랐던 횟수]
+        self.held_miss = 0            # 믿기로 한 뒤 그 값이 안 온 횟수 (연달아)
+        self.held_stop = ""           # 이번 실행에서 더는 안 믿기로 한 까닭
 
     def off(self, why):
         self.mode, self.why = "꺼짐", why
@@ -263,11 +275,19 @@ class QuickCount:
         o, n = max(c.items(), key=lambda kv: kv[1])
         return o if n >= QUICK_NEED and n >= sum(c.values()) * 0.8 else None
 
+    def held_ok(self):
+        """작은 요청의 답에 딸려 오는 frtmpSeatCnt·mvSeatCnt('결제 중 수'의 재료)를 믿어도 되는가: 상영표와 견준 결과."""
+        ok, bad = self.held_cmp
+        return bool(QUICK_HELD and not self.held_stop and self.mode == "켜짐"
+                    and ok >= QUICK_HELD_NEED and ok >= (ok + bad) * 0.9)
+
     def due(self):
         """이번 차례에 작은 요청을 보낼 차례인가."""
         if self.mode == "꺼짐" or not self.rows:
             return False
-        return self.since < (QUICK_PER_FULL if self.mode == "켜짐" else 1)
+        if self.mode != "켜짐":
+            return self.since < 1
+        return self.since < (QUICK_PER_FULL_HELD if self.held_ok() else QUICK_PER_FULL)
 
     def url(self, site):
         x = max(self.rows, key=lambda v: str(v.get("scnsrtTm")))       # 가장 늦은 회차로 묻는다 (지난 회차로 묻지 않게)
@@ -293,8 +313,14 @@ class QuickCount:
                     c[self.quick[k] - v] = c.get(self.quick[k] - v, 0) + 1
                     if sum(c.values()) > 60:                           # 오래된 것은 반으로 줄여 요즘 것을 더 믿는다
                         self.diff[k] = {o: n // 2 for o, n in c.items() if n // 2}
+                    if k in self.ext:                                  # 남은 수가 그대로인 회차만: 작은 요청의 값이 상영표와 같은가
+                        x = next(r for r in rows if str(r["scnSseq"]) == k)
+                        same = self.ext[k] == (str(x.get("frtmpSeatCnt")), str(x.get("mvSeatCnt")))
+                        self.held_cmp[0 if same else 1] += 1
+                        if sum(self.held_cmp) > 60:
+                            self.held_cmp = [n // 2 for n in self.held_cmp]
         self.moved = {k: (self.full[k], v) for k, v in new.items() if k in self.full and self.full[k] != v}
-        self.rows, self.full, self.quick, self.since = [dict(x) for x in rows], new, None, 0
+        self.rows, self.full, self.quick, self.since, self.ext = [dict(x) for x in rows], new, None, 0, {}
         self.judge()
 
     def judge(self):
@@ -318,11 +344,23 @@ class QuickCount:
 
     def on_quick(self, text, took):
         """작은 요청의 답을 받았을 때. 켜져 있으면 상영표 줄 모양(남은 수만 새것, _quick 표시)으로 돌려주고, 아니면 None."""
+        j = {}
         try:
-            got = {str(x["scnSseq"]): int(x["movbktCnt"]) for x in json.loads(text)["data"]["atktScnSseqList"]
+            j = json.loads(text)["data"]
+            got = {str(x["scnSseq"]): int(x["movbktCnt"]) for x in j["atktScnSseqList"]
                    if x.get("scnYmd") == self.rows[0]["scnYmd"] and x.get("scnsNo") == self.rows[0]["scnsNo"]}
         except Exception:
             got = {}
+        ext = {}                      # 같이 딸려 온 상영표 줄에서 회차 → (frtmpSeatCnt, mvSeatCnt, frSeatCnt). 모양이 다르면 빈 채로 둔다
+        if QUICK_HELD and got and not self.held_stop:
+            try:
+                for x in j["atktNewScnSseqList"]["data"]:
+                    if x.get("scnYmd") == self.rows[0]["scnYmd"] and x.get("scnsNo") == self.rows[0]["scnsNo"]:
+                        a, b, c = str(x.get("frtmpSeatCnt")), str(x.get("mvSeatCnt")), str(x.get("frSeatCnt"))
+                        if a.isdigit() and b.isdigit() and c.isdigit():
+                            ext[str(x["scnSseq"])] = (a, b, int(c))
+            except Exception:
+                ext = {}
         if not got or any(k not in got for k in self.full):
             self.bad("작은 요청의 답이 달라요")
             return None
@@ -336,10 +374,23 @@ class QuickCount:
                 self.stale += got[k] - o == a
         self.moved = {}
         self.quick = got if self.quick is None else {k: v for k, v in got.items() if self.quick.get(k) == v}
+        self.ext = {k: v[:2] for k, v in ext.items()}
         if self.mode != "켜짐" or any(self.offset(k) is None for k in self.full):
             return None
-        return [dict(x, frSeatCnt=str(max(0, got[str(x["scnSseq"])] - self.offset(str(x["scnSseq"])))), _quick=True)
-                for x in self.rows]
+        held, out = self.held_ok(), []
+        for x in self.rows:
+            k = str(x["scnSseq"])
+            row = dict(x, frSeatCnt=str(max(0, got[k] - self.offset(k))), _quick=True)
+            e = ext.get(k)
+            if held and e is not None and e[2] == int(row["frSeatCnt"]):
+                # 같은 답 안의 남은 수와도 맞을 때만: 이 줄은 '결제 중 수'까지 새것이다 (_qheld)
+                row.update(frtmpSeatCnt=e[0], mvSeatCnt=e[1], _qheld=True)
+            out.append(row)
+        if held:
+            self.held_miss = 0 if all(r.get("_qheld") for r in out) else self.held_miss + 1
+            if self.held_miss >= 3:
+                self.held_stop = "작은 요청의 답에 결제 중 수가 제대로 안 와요"
+        return out
 
 
 def quick_on():
@@ -3609,6 +3660,7 @@ def main(chosen=None, jobs=None):
         def pre_note(r, d):
             """좌석표를 먼저 청했는지·지난번 것을 못 썼는지 적어 둔다 (확인용, 처음 몇 번만)."""
             try:
+                st["pre_key"] = r.get("early")
                 if r.get("early"):
                     st["pre_n"] = st.get("pre_n", 0) + 1
                 if r.get("unused"):
@@ -3622,7 +3674,7 @@ def main(chosen=None, jobs=None):
             """이 날짜의 회차별 남은 수를 한 번 묻는다: 작은 요청(QuickCount)을 믿을 수 있으면 그것으로, 아니면 상영표로.
             어느 쪽이든 요청 한 번이고 간격(POLL_SEC)도 같아요."""
             q = st.setdefault("quick", {}).setdefault((th["site_no"], d), QuickCount())
-            was = q.mode
+            was, was_h = q.mode, q.held_ok()
             if quick_on() and q.due() and time.time() >= slow_until[0] and (th["site_no"], d) not in burst_box:
                 t_next = max(time.time(), last_click[0] + POLL_SEC)
                 ds = [x for x in DATES if x in st.get("btn", ()) and x not in st.get("past", ())]
@@ -3646,17 +3698,40 @@ def main(chosen=None, jobs=None):
                     else:
                         q.bad(f"작은 요청을 못 받아요 (HTTP {r['status']})")
                     quick_say(q, was, d)
+                    held_say(q, was_h, d)
                     if rows is not None:
                         return rows
                     if r["status"] == 0 or r["status"] >= 500:
                         raise ServerSlow(f"남은 수 요청 {'HTTP ' + str(r['status']) if r['status'] else str(r['text'])[:80]}, {took:.1f}초 걸림")
-                    was = q.mode                       # 견주는 중이거나 답이 이상함 → 이어서 상영표를 묻는다 (간격은 paced_api가 지킴)
+                    was, was_h = q.mode, q.held_ok()   # 견주는 중이거나 답이 이상함 → 이어서 상영표를 묻는다 (간격은 paced_api가 지킴)
             n_lat = len(lat["상영표"])
             data = paced_api(page, th, d, pre=(lambda: seat_pre(th, d, q, False)) if quick_on() else None)
             if quick_on():
                 q.on_full([x for x in data if is_wanted(x, d)], lat["상영표"][-1] if len(lat["상영표"]) > n_lat else None)
                 quick_say(q, was, d)
+                held_say(q, was_h, d)
             return data
+
+        def qheld_fetched(th, d):
+            """작은 요청으로 알아챈 '숨은 잡기' 때문에 좌석표를 다시 받을 때마다 센다. 평소엔 1시간에 1~3번인데 10분에
+            QUICK_HELD_FETCH_MAX번을 넘으면 값이 흔들리는 것으로 보고 이번 실행에선 예전 방식으로 돌아간다 (요청이 늘지 않게)."""
+            qf = st["qheld_f"] = [t for t in st.get("qheld_f", []) if time.time() - t < 600] + [time.time()]
+            qq = st.get("quick", {}).get((th["site_no"], d))
+            if len(qf) > QUICK_HELD_FETCH_MAX and qq is not None and not qq.held_stop:
+                qq.held_stop = f"작은 요청의 결제 중 수가 10분에 {len(qf)}번 늘었다고 나와요 (값이 흔들리는 듯)"
+                print(f"\n[{now()}] (작은 요청) {int(d[6:])}일은 다시 {QUICK_PER_FULL + 1}번에 한 번 상영표로 "
+                      f"'결제 중 수'를 봐요: {qq.held_stop}")
+
+        def held_say(q, was_h, d):
+            now_h = q.held_ok()
+            if now_h == was_h:
+                return
+            if now_h:
+                print(f"\n[{now()}] ⚡ {int(d[6:])}일은 작은 요청의 답에 '결제 중 수'도 같이 와요 (상영표와 {q.held_cmp[0]}번 견줘 같음) "
+                      f"→ 이제 매번 그것까지 보고, 느린 상영표는 {QUICK_PER_FULL_HELD + 1}번에 한 번만 물어요 (요청 수는 그대로)")
+            elif q.mode == "켜짐":      # 작은 요청을 아예 끈 때는 quick_say가 따로 알린다
+                print(f"\n[{now()}] (작은 요청) {int(d[6:])}일은 다시 {QUICK_PER_FULL + 1}번에 한 번 상영표로 '결제 중 수'를 봐요: "
+                      f"{q.held_stop or '상영표와 값이 달라요'}")
 
         def quick_say(q, was, d):
             if q.mode == was:
@@ -4022,11 +4097,15 @@ def main(chosen=None, jobs=None):
                     seen_d = st.setdefault("seen_d", {})     # 날짜 → 직전에 상영표를 받은 때 (발견이 얼마나 늦을 수 있었는지 기록용)
                     t_prev_d, seen_d[d] = seen_d.get(d), t_data
                     t_prev_f = st.setdefault("full_t", {}).get(d)      # 직전에 상영표(결제 중 수가 있는 것)를 받은 때
-                    if not any(x.get("_quick") for x in shows):
+                    if not any(x.get("_quick") and not x.get("_qheld") for x in shows):
                         st["full_t"][d] = t_data
                     if t_prev_d and t_data - t_prev_d < 600:
                         gaps.setdefault(d, []).append(t_data - t_prev_d)
-                    for x in show_order(shows, known, d):
+                    order = show_order(shows, known, d)
+                    pk = st.pop("pre_key", None)
+                    if pk:      # 크롬이 좌석표를 먼저 청해 둔 회차부터 본다 (다른 회차가 '숨은 잡기'로 앞에 끼면 그 좌석표를 못 쓰고 요청이 1번 늘어서)
+                        order = sorted(order, key=lambda v: f"{d}_{v.get('scnsNo')}_{v.get('scnSseq')}" != pk)
+                    for x in order:
                         hhmm = x["scnsrtTm"][:4]
                         tier = time_tier(hhmm)
                         if tier is None or night_skipped(hhmm):
@@ -4041,10 +4120,11 @@ def main(chosen=None, jobs=None):
                         # 맞다면 남은 수가 그대로여도(풀리자마자 4초 안에 남이 잡은 경우) 누가 잡았다는 걸 상영표만으로 안다.
                         # → 좌석표를 한 번 받아 그 자리가 원하는 자리면 5분 뒤 풀림 집중 보기(⏳)를 건다. 같은지 확인되기 전엔 적기만 한다.
                         quick = bool(x.get("_quick"))       # 작은 요청으로 받은 줄: 남은 수만 새것이라 '결제 중 수'는 견주지 않는다
-                        guess = {} if quick else held_guess(x)
+                        qheld = bool(x.get("_qheld"))       # 12/24: 다만 작은 요청에 '결제 중 수'도 같이 온 게 확인된 줄은 견준다 (QUICK_HELD)
+                        guess = held_guess(x) if (qheld or not quick) else {}
                         held_seen = st.setdefault("held", {})
                         g_prev = held_seen.get(key) or {}
-                        if not quick:
+                        if qheld or not quick:
                             held_seen[key] = guess
                         f_ok = held_form(st)
                         f_use = f_ok or next((f for f in HELD_FORMS if f in guess), None)
@@ -4059,12 +4139,16 @@ def main(chosen=None, jobs=None):
                             if go:
                                 st["held_fetch_t"] = time.time()
                                 recheck.add(key)
+                                if qheld:
+                                    qheld_fetched(th, d)
                             elif f_ok:
                                 st.setdefault("held_wait", set()).add(key)    # 5초 제한에 걸린 건 버리지 않고 제한이 풀리면 본다
                         elif (key in st.get("held_wait", ()) and time.time() - st.get("held_fetch_t", 0) >= HELD_FETCH_GAP):
                             st["held_wait"].discard(key)
                             st["held_fetch_t"] = time.time()
                             recheck.add(key)
+                            if qheld:
+                                qheld_fetched(th, d)
                         same = (key in known and fr == known[key] and key not in recheck
                                 and visits[d] % every.get(d, FULL_RECHECK_EVERY) != 0)
                         if fresh_t and not same:
@@ -4138,7 +4222,8 @@ def main(chosen=None, jobs=None):
                                 dump_raw(raw_kind, page.evaluate(
                                     "(k) => (window.__pdSeatRaw && window.__pdSeatRaw.get(k)) || ''",
                                     f"{d}_{x['scnsNo']}_{x['scnSseq']}"))
-                            held_check(st, guess, len(now04), f"{int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}")
+                            if guess or not quick:       # 작은 요청 차례에 '결제 중 수'가 없는 건 당연한 일이라 적지 않는다
+                                held_check(st, guess, len(now04), f"{int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}")
                             if quick and f_ok:
                                 # 작은 요청으로 안 변화는 좌석표로 이미 봤으니, 다음 상영표가 그걸 '숨은 잡기'로 다시 세지 않게 맞춰 둔다
                                 held_seen[key] = {f_ok: len(now04) + held_offset(st, f_ok)}
@@ -4169,7 +4254,8 @@ def main(chosen=None, jobs=None):
                                     if f_use and f_use in guess and f_use in g_prev:
                                         off = held_offset(st, f_use)
                                         bits.append(f"결제 중 수 {g_prev[f_use] - off}→{guess[f_use] - off}"
-                                                    + (f", 직전 상영표 {t_data - t_prev_f:.2f}초 전" if t_prev_f else ""))
+                                                    + (f", {'결제 중 수를 직전에 본 지' if qheld else '직전 상영표'} "
+                                                       f"{t_data - t_prev_f:.2f}초{'' if qheld else ' 전'}" if t_prev_f else ""))
                                     if quick:
                                         bits.append("작은 요청으로 봄")
                                     bits.append(f"상영표 받고 {t_seat - t_data:.2f}초 뒤 좌석표")
@@ -4189,12 +4275,28 @@ def main(chosen=None, jobs=None):
                                     if len(just) >= SEATS_N and st.get("miss_said", {}).get(key) != tuple(just):
                                         # 깅이 12/23 "왜 알림조차 안왔어": 원하는 자리가 나왔는데 빈 모습을 보기 전에 남이 잡은 것도 알린다
                                         st.setdefault("miss_said", {})[key] = tuple(just)
-                                        telegram(f"👀 원하는 자리가 나왔는데 이미 다른 사람이 결제 중이에요: {th['name']} {int(d[6:])}일 "
+                                        # 12/24 깅이 "왜 취소표 잡지를 못하니": 남은 수가 그대로였으면 빈자리로 보일 틈이 없던 것이라 그렇게 적는다
+                                        head = ("👀 원하는 자리가 빈자리로 나올 틈 없이 다른 사람에게 넘어갔어요 (지금 그 사람이 결제 중)"
+                                                if fr_was == fr else "👀 원하는 자리가 나왔는데 이미 다른 사람이 결제 중이에요")
+                                        telegram(f"{head}: {th['name']} {int(d[6:])}일 "
                                                  f"{hhmm[:2]}:{hhmm[2:]} {', '.join(just)}\n결제를 안 하면 "
                                                  f"{f_t(max(win[0], t_seat))[:5]}~{f_t(win[1])[:5]}쯤 다시 풀릴 수 있어요. 그때 나오면 바로 잡을게요.")
                                 hot[key] = win
                             else:
                                 hot.pop(key, None)
+                            said = st.get("miss_said", {}).get(key)
+                            if said and not first_map:
+                                # 👀로 알린 자리가 풀리지 않고 '판매'가 됐으면 = 잡은 사람이 결제를 마침. 알림이 그 뒤로 끊기면
+                                # 어떻게 됐는지 알 수 없어서 한 번 알려 준다 (좌석표는 이미 받은 것, 요청 없음)
+                                s_of = {seat_name(sx): sx.get("stus") for sx in seats}
+                                if all(s_of.get(nm) == "01" for nm in said):
+                                    st["miss_said"].pop(key, None)
+                                    print(f"[{now()}] (확인용) 👀로 알린 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} {', '.join(said)}: "
+                                          f"다시 풀리지 않고 '판매'로 바뀜 (잡은 사람이 결제를 마친 것)")
+                                    telegram(f"🔒 아까 알린 {th['name']} {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} {', '.join(said)}은(는) "
+                                             f"잡은 사람이 결제를 마쳤어요 (다시 풀리지 않음).")
+                                elif not any(s_of.get(nm) == "04" for nm in said):
+                                    st["miss_said"].pop(key, None)       # 풀렸거나 일부만 팔림 → 따로 알리지 않는다
                         except Exception as e:
                             log_detail(f"  결제 중 자리 확인 실패: {str(e)[:120]}")
                         # 기록용: 지난번 좌석표와 견줘 새로 풀린 좌석 (요청 없음, 이미 받은 좌석표만 씀)
