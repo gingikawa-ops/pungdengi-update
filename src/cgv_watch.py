@@ -238,6 +238,17 @@ PRE_SEAT = True        # 12/24 깅이 "잡는 과정에서 더 단축": 남은 �
                        # 잡기 요청은 예전처럼 SEAT_JS만 보낸다. 헷갈릴 만한 때는 하지 않는다 (seat_pre). 배포판에서는 끔.
 PRE_SEAT_MAX_MS = 400  # 먼저 청한 좌석표는 이 시간 안에 이어 받을 때만 쓴다 (더 오래됐으면 버리고 새로 받는다)
 
+DIRECT_SEAT = True     # 12/26 깅이 "다시 연구해": 볼 회차가 하나만 남았고 그 상영이 가까우면, 남은 수를 묻는 대신 그 회차 좌석표를
+                       # 차례마다 바로 받는다 (좌석표를 받은 크롬이 빈 연석을 보는 그 자리에서 잡기 요청까지 보내는 건 예전 그대로).
+                       # 예전: 남은 수(0.09초) → 바뀌었으면 좌석표(0.14초) → 잡기. 이제: 좌석표(0.14초) → 잡기. 알아챈 뒤 0.09초쯤 준다.
+                       # 회차가 둘 이상이면 남은 수 요청 하나가 회차를 다 알려 줘서 그쪽이 낫다 → 하나만 남았을 때만 한다.
+                       # 차례마다 요청 하나인 건 같아서 요청 수는 그대로 (좌석표가 540KB라 받는 양은 늘어남). 배포판에서는 끔 (quick_on).
+                       # 가짜 CGV 286번씩: 상대가 풀린 지 0.3/0.5/0.8초 뒤에 잡을 때 우리가 잡는 비율 0→7% / 19→26% / 49→56%. 실제 CGV 미확인.
+DIRECT_SEAT_BEFORE_MIN = 240   # 그 회차 시작 이만큼 전부터만 (취소표는 상영 3시간 전부터 몰린다. 좌석표를 며칠씩 차례마다 받지는 않게)
+DIRECT_SEAT_PER = 20   # 이 차례에 한 번은 예전처럼 남은 수를 묻는다 (상태 줄의 남은 수를 새로 받고, 이용 제한 화면도 예전 길로 알아채게)
+DIRECT_SEAT_SLOW = 0.25   # 그렇게 받는 좌석표가 이보다 느려지면(최근 20번 중간값, 초) 한동안 예전 방식으로 돌아간다
+DIRECT_SEAT_OFF_SEC = 600  # 느려졌거나 3번 연달아 못 받았을 때 예전 방식으로 돌아가 있는 시간
+
 
 def pre_seat_on():
     if not PRE_SEAT:
@@ -1052,6 +1063,16 @@ def too_soon(d, hhmm):
     except (ValueError, TypeError):
         return False
     return start - datetime.datetime.now() < datetime.timedelta(minutes=NO_CANCEL_MIN)
+
+
+def mins_to_start(d, hhmm):
+    """d(YYYYMMDD) hhmm 회차 시작까지 남은 분. 시각을 못 읽으면 None."""
+    try:
+        start = (datetime.datetime.strptime(d, "%Y%m%d")
+                 + datetime.timedelta(hours=int(hhmm[:2]), minutes=int(hhmm[2:4])))
+    except (ValueError, TypeError):
+        return None
+    return (start - datetime.datetime.now()).total_seconds() / 60
 
 
 def date_over(d, slots):
@@ -3711,10 +3732,72 @@ def main(chosen=None, jobs=None):
             except Exception:
                 pass
 
+        def direct_seat(th, d, q):
+            """(12/26) 이번 차례에 남은 수를 묻는 대신 좌석표를 바로 받을 회차 줄. 그럴 때가 아니면 None (DIRECT_SEAT).
+            볼 회차가 딱 하나 남았고(날짜도 하나), 그 상영이 DIRECT_SEAT_BEFORE_MIN분 안쪽이고, 그 회차 좌석표를 한 번은 받아 둔 때만.
+            DIRECT_SEAT_PER번에 한 번, 로그인을 새로 받는 중, 천천히 보는 중, 여러 항목을 번갈아 볼 때는 예전 그대로."""
+            try:
+                if (not DIRECT_SEAT or time.time() < st.get("ds_off_t", 0) or len(jobs) > 1 or not quick_on()
+                        or q.mode != "켜짐" or not q.rows or relogin.on or time.time() < slow_until[0]
+                        or (th["site_no"], d) in burst_box):
+                    return None
+                if [x for x in DATES if x not in st.get("past", ())] != [d]:
+                    return None
+                rows = [x for x in q.rows if is_wanted(x, d)]
+                if len(rows) != 1:
+                    return None
+                x = rows[0]
+                key = (d, x["scnSseq"])
+                left = mins_to_start(d, str(x["scnsrtTm"])[:4])
+                if left is None or left > DIRECT_SEAT_BEFORE_MIN or key not in st["known"] or key not in st.get("groups", {}):
+                    return None
+                if st.get("ds_run", 0) >= DIRECT_SEAT_PER - 1:
+                    st["ds_run"] = 0            # 이번 차례는 예전처럼 남은 수를 묻는다
+                    return None
+                return x
+            except Exception:
+                return None
+
+        def ds_took(took):
+            """바로 받은 좌석표에 걸린 시간. 차례마다 받다가 CGV가 좌석표를 느리게 주기 시작하면 이득이 없으니 예전 방식으로 돌아간다."""
+            st["ds_fail"] = 0
+            v = st["ds_lat"] = (st.get("ds_lat", []) + [took])[-20:]
+            mid = sorted(v)[len(v) // 2]
+            if len(v) >= 20 and mid > DIRECT_SEAT_SLOW:
+                st["ds_off_t"], st["ds_lat"] = time.time() + DIRECT_SEAT_OFF_SEC, []
+                print(f"\n[{now()}] ⚡ 차례마다 바로 받는 좌석표가 느려져서(최근 20번 중간 {mid:.2f}초) "
+                      f"{DIRECT_SEAT_OFF_SEC // 60}분 동안은 예전처럼 남은 수부터 물어요")
+
+        def ds_failed():
+            st["ds_fail"] = st.get("ds_fail", 0) + 1
+            if st["ds_fail"] >= 3:
+                st["ds_off_t"], st["ds_fail"] = time.time() + DIRECT_SEAT_OFF_SEC, 0
+                print(f"\n[{now()}] ⚡ 좌석표를 바로 받는 게 3번 연달아 안 돼서 "
+                      f"{DIRECT_SEAT_OFF_SEC // 60}분 동안은 예전처럼 남은 수부터 물어요")
+
         def ask_data(page, th, d):
             """이 날짜의 회차별 남은 수를 한 번 묻는다: 작은 요청(QuickCount)을 믿을 수 있으면 그것으로, 아니면 상영표로.
             어느 쪽이든 요청 한 번이고 간격(POLL_SEC)도 같아요."""
             q = st.setdefault("quick", {}).setdefault((th["site_no"], d), QuickCount())
+            st["ds_key"] = None
+            x = direct_seat(th, d, q)
+            if x is not None:
+                # 볼 회차가 하나뿐: 남은 수를 묻지 않고 간격만 지킨 뒤, 아래에서 이 회차 좌석표를 바로 받게 한다 (요청은 그 좌석표 하나)
+                wait = POLL_SEC - (time.time() - last_click[0])
+                if wait > 0:
+                    page.wait_for_timeout(int(wait * 1000))
+                last_click[0] = time.time()
+                key = (d, x["scnSseq"])
+                st["ds_key"] = key
+                st["ds_run"] = st.get("ds_run", 0) + 1
+                st["ds_n"] = st.get("ds_n", 0) + 1
+                st["recheck"].add(key)
+                if st["ds_n"] == 1:
+                    hhmm = str(x["scnsrtTm"])[:4]
+                    print(f"\n[{now()}] ⚡ 볼 회차가 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]} 하나만 남아서, 남은 수를 묻는 대신 "
+                          f"좌석표를 차례마다 바로 봐요 (빈 연석이 보이면 그 자리에서 잡아요. 차례마다 요청 하나인 건 그대로, "
+                          f"{DIRECT_SEAT_PER}번에 한 번은 남은 수도 물어요)")
+                return [dict(x, frSeatCnt=str(st["known"][key]), _quick=True, _direct=True)]
             was, was_h = q.mode, q.held_ok()
             if quick_on() and q.due() and time.time() >= slow_until[0] and (th["site_no"], d) not in burst_box:
                 t_next = max(time.time(), last_click[0] + POLL_SEC)
@@ -4244,6 +4327,8 @@ def main(chosen=None, jobs=None):
                             seats, held = got["seats"], got.get("held")
                             early = (got.get("early") or 0) / 1000       # 좌석표를 먼저 청해 둔 덕에 번 시간(초)
                             lat["좌석표"].append(time.time() - t_sq + early - (held["ms"] / 1000 if held else 0))
+                            if st.get("ds_key") == key:
+                                ds_took(time.time() - t_sq - (held["ms"] / 1000 if held else 0))
                             if early:
                                 st["pre_used"] = st.get("pre_used", 0) + 1
                                 if st["pre_used"] <= 5 or st["pre_used"] % 200 == 0:
@@ -4255,6 +4340,8 @@ def main(chosen=None, jobs=None):
                                     print(f"[{now()}] (확인용) 먼저 청한 좌석표({got['skipped']})를 쓰지 않았어요 "
                                           f"(요청 1번 덤, 지금까지 {st['pre_lost']}번)")
                         except Exception:
+                            if st.get("ds_key") == key:
+                                ds_failed()
                             # 좌석표를 못 받았으면 다음 차례에 꼭 다시 받는다. 예전엔 남은 수만 새 값으로 남아 '그대로'로 보고
                             # 최대 1~2분(FULL_RECHECK_EVERY) 동안 풀린 자리를 안 봤다 (12/23)
                             recheck.add(key)
@@ -4322,7 +4409,9 @@ def main(chosen=None, jobs=None):
                                         bits.append(f"결제 중 수 {g_prev[f_use] - off}→{guess[f_use] - off}"
                                                     + (f", {'결제 중 수를 직전에 본 지' if qheld else '직전 상영표'} "
                                                        f"{t_data - t_prev_f:.2f}초{'' if qheld else ' 전'}" if t_prev_f else ""))
-                                    if quick:
+                                    if x.get("_direct"):
+                                        bits.append("좌석표를 차례마다 바로 보는 중이라 남은 수는 마지막으로 물어본 값")
+                                    elif quick:
                                         bits.append("작은 요청으로 봄")
                                     bits.append(f"상영표 받고 {t_seat - t_data:.2f}초 뒤 좌석표")
                                     print(f"[{now()}] (확인용) 빈 모습을 못 보고 잡힌 자리 {int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}: "
@@ -4348,6 +4437,13 @@ def main(chosen=None, jobs=None):
                                         fact = (f"\n풍뎅이가 {t_data - t_prev_d:.1f}초 전에 봤을 때까지 팔린 자리였고 남은 수도 {fr}석 그대로였어요. "
                                                 f"빈자리로 보인 순간이 없어서 잡을 수 없던 자리예요."
                                                 if fr_was == fr and t_prev_d else "")
+                                        if x.get("_direct"):
+                                            # 좌석표를 차례마다 바로 볼 땐 남은 수를 안 물었으니 '남은 수 그대로'라고 하지 않는다
+                                            t_pm = st.get("free_t", {}).get(key)
+                                            head = "👀 원하는 자리가 풀리자마자 다른 사람에게 넘어갔어요 (지금 그 사람이 결제 중)"
+                                            fact = (f"\n풍뎅이가 {t_seat - t_pm:.1f}초 전에 받은 좌석표에선 팔린 자리였고, 이번 좌석표에선 "
+                                                    f"이미 다른 사람이 결제 중이었어요. 그 사이에 풀렸다가 바로 잡혀서 빈자리로 보인 순간이 없었어요."
+                                                    if t_pm else "")
                                         st.setdefault("miss_t", {})[key] = t_seat
                                         telegram(f"{head}: {th['name']} {int(d[6:])}일 "
                                                  f"{hhmm[:2]}:{hhmm[2:]} {', '.join(just)}{fact}\n결제를 안 하면 "
