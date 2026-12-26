@@ -89,6 +89,10 @@ RELOAD_WHEN_CLOSED_SEC = 30      # 날짜가 아직 안 열렸을 때 화면을 
 CLOSED_CHECK_SEC = 5             # 12/14 가원 님: 안 열린 날짜는 감시 차례를 쓰지 않고 건너뛰고,
                                  # 이 간격(초)마다 날짜 목록만 가볍게 받아 열렸는지 확인 → 열리면 바로 감시에 넣음
 FULL_RECHECK_EVERY = 30          # 날짜마다 이 횟수만큼 볼 때마다 그 날짜의 모든 회차 좌석을 다시 확인
+FULL_RECHECK_HELD_X = 10         # 12/26 깅이 "결국 보완할 것이 없다고?": 작은 요청의 답에 '결제 중 수'까지 와서(QUICK_HELD) 남은 수가
+                                 # 그대로인 변화도 차례마다 알아채는 날짜는 '전체 다시 보기'를 이 배수만큼 드물게 한다 (30번 → 300번에 한 번).
+                                 # 12/24~26 기록에서 자리를 알아챈 17번은 모두 남은 수나 결제 중 수가 바뀐 덕이었고, 전체 다시 보기로만 안 건 0번.
+                                 # 회차 4개면 좌석표 요청(하나 540KB)이 1시간에 약 430번 준다. 잡는 길은 그대로. 1이면 예전과 똑같음.
 PRIO_DATES_N = 0                 # 12/10 가원 님: 모든 날짜를 똑같이 (0). 날짜가 많을 때 앞쪽 날짜 이만큼은 매번, 나머지는 두 번에 한 번씩 확인
                                  # (날짜 버튼 누르는 간격·횟수는 그대로라 요청 수는 같다. 0이면 모든 날짜를 똑같이)
                                  # 2026-12-09: 날짜 6개면 한 바퀴 4.5초 → 앞 2개는 3초마다, 나머지는 6초마다
@@ -3645,6 +3649,26 @@ def main(chosen=None, jobs=None):
             hhmm = str(x.get("scnsrtTm") or "")[:4]
             return is_mine(x) and time_tier(hhmm) is not None and not night_skipped(hhmm) and not too_soon(d, hhmm)
 
+        def recheck_every(th, d):
+            """이 날짜의 '전체 다시 보기'(보는 회차 좌석표를 모두 다시 받기)를 몇 번 볼 때마다 할지.
+            작은 요청으로 '결제 중 수'까지 차례마다 보고(held_ok) 그 값이 좌석표와 맞는 것도 확인된(held_form) 날짜는
+            FULL_RECHECK_HELD_X배 드물게 한다. 원하는 자리가 결제 중이거나(⏳) 👀로 알린 자리가 있는 동안은 예전 간격 그대로
+            (풀림 예상 시각과 🔒 알림이 늦지 않게)."""
+            base = every.get(d, FULL_RECHECK_EVERY)
+            try:
+                q = st.get("quick", {}).get((th["site_no"], d))
+                if (FULL_RECHECK_HELD_X <= 1 or q is None or not q.held_ok() or not held_form(st)
+                        or any(k[0] == d for k in st.get("hot", ())) or any(k[0] == d for k in st.get("miss_said", ()))):
+                    return base
+                if d not in st.setdefault("recheck_said", set()):
+                    st["recheck_said"].add(d)
+                    print(f"\n[{now()}] ⚡ {int(d[6:])}일은 남은 수와 결제 중 수를 차례마다 보고 있어서, 좌석표 전체 다시 받기를 "
+                          f"{base}번에 한 번에서 {base * FULL_RECHECK_HELD_X}번에 한 번으로 줄여요 "
+                          f"(수가 바뀌면 그때 바로 받는 건 그대로, 요청 수가 줄어요)")
+                return base * FULL_RECHECK_HELD_X
+            except Exception:
+                return base
+
         def seat_pre(th, d, q, small):
             """(12/24) 남은 수 답을 받은 크롬이 그 자리에서 '바뀐 회차의 좌석표'를 먼저 청하게 할 거리 (PRE_SEAT, API_PRE_JS).
             파이썬이 이번 차례에 꼭 그 좌석표부터 청할 때만 만든다: 보는 회차를 다 알고 있고, 따로 다시 볼 회차가 없고,
@@ -3653,7 +3677,7 @@ def main(chosen=None, jobs=None):
                 if not pre_seat_on() or not q.rows or q.mode != "켜짐":
                     return None
                 known, recheck = st["known"], st["recheck"]
-                if (st.get("visits", {}).get(d, 0) + 1) % every.get(d, FULL_RECHECK_EVERY) == 0:
+                if (st.get("visits", {}).get(d, 0) + 1) % recheck_every(th, d) == 0:
                     return None
                 if any(k[0] == d for k in recheck) or any(k[0] == d for k in st.get("held_wait", ())):
                     return None
@@ -4192,7 +4216,7 @@ def main(chosen=None, jobs=None):
                             if qheld:
                                 qheld_fetched(th, d)
                         same = (key in known and fr == known[key] and key not in recheck
-                                and visits[d] % every.get(d, FULL_RECHECK_EVERY) != 0)
+                                and visits[d] % recheck_every(th, d) != 0)
                         if fresh_t and not same:
                             # 12/23: 이번 차례에 이미 잡을 자리를 찾았으면 다른 회차 좌석표(하나에 0.1~0.2초)는 받지 않고
                             # 바로 잡으러 간다. 이 회차는 다음 차례에 본다. (12/7~18 놓친 5번 모두 발견 뒤 1.9~4.8초 안에 남이 잡음)
