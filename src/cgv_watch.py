@@ -570,7 +570,7 @@ def load_settings():
 def use_job(s):
     """설정 값을 프로그램 설정에 반영합니다 (감시 목록의 항목을 바꿀 때마다)."""
     global THEATERS, MOVIE_KEYWORD, SCREEN_KEYWORD, DATES, SIGNAL_DATES, TIME_TIERS, SEATS_N, ROW_PRIORITY
-    global CENTER_BLOCK, CENTER_SEATS, CENTER_FIRST, DATE_BEFORE_SEAT, BEEP_ON, MAX_BOOKINGS, ROTATION, POLL_SEC
+    global CENTER_BLOCK, CENTER_SEATS, CENTER_FIRST, DATE_BEFORE_SEAT, BEEP_ON, MAX_BOOKINGS, ROTATION, POLL_SEC, NO_CANCEL_MIN
     global NIGHT_SKIP, VOUCHER, DIRECT_HOLD
     VOUCHER = bool(s.get("voucher"))
     DIRECT_HOLD = True
@@ -586,6 +586,8 @@ def use_job(s):
     CENTER_FIRST, DATE_BEFORE_SEAT = bool(s["center_first"]), bool(s["date_before_seat"])
     BEEP_ON, MAX_BOOKINGS = bool(s["beep_on"]), int(s["max_bookings"])
     POLL_SEC = max(0.3, float(s.get("poll_sec", POLL_SEC)))
+    m = s.get("no_cancel_min")          # 체크를 껐거나 예전 설정이면 None → 기본값
+    NO_CANCEL_MIN = NO_CANCEL_MIN_DEFAULT if m is None else max(0, int(m))
     ROTATION = _rotation()
     CENTER_INFO.clear()
     CENTER_WARNED.clear()
@@ -615,7 +617,7 @@ def apply_settings(s):
           + (f" / {REST_HOURS[0][:2]}:{REST_HOURS[0][2:]}~{REST_HOURS[1][:2]}:{REST_HOURS[1][2:]} 쉬기" if REST_HOURS else "") + "\n"
           f"            좌석 {SEATS_N}연석, 열 {'>'.join(ROW_PRIORITY)}, "
           f"범위 {('%d~%d번' % CENTER_BLOCK) if CENTER_BLOCK else '자동(가운데 블럭)'}, "
-          f"정중앙 {','.join(map(str, CENTER_SEATS))}, 감시 간격 {POLL_SEC}초")
+          f"정중앙 {','.join(map(str, CENTER_SEATS))}, 감시 간격 {POLL_SEC}초, 상영 {NO_CANCEL_MIN}분 전까지 잡음")
 CUR = {"site": None, "date": None}   # 지금 화면에 떠 있는 극장·날짜
 
 BASE = "https://cgv.co.kr"
@@ -1053,6 +1055,8 @@ def night_skipped(hhmm):
 
 
 NO_CANCEL_MIN = 30   # 시작 30분 전부터는 예매 취소가 안 돼서 예매하지 않는다 (2026-12-08 사용자 요청)
+# 12/27 깅이 "체크박스를 만들어줘 상영 몇분전까지 잡기": CGV 탭 [기타]에서 켜면 그 분, 끄면 이 기본값 (use_job)
+NO_CANCEL_MIN_DEFAULT = NO_CANCEL_MIN
 
 
 def too_soon(d, hhmm):
@@ -1076,7 +1080,7 @@ def mins_to_start(d, hhmm):
 
 
 def date_over(d, slots):
-    """그 날짜에서 본 예매 대상 회차(시작 시각 slots)가 전부 끝났으면(시작 30분 전부터는 예매 안 함) True. 본 회차가 없으면 날짜가 지났는지만 본다."""
+    """그 날짜에서 본 예매 대상 회차(시작 시각 slots)가 전부 끝났으면(시작 NO_CANCEL_MIN분 전부터는 예매 안 함) True. 본 회차가 없으면 날짜가 지났는지만 본다."""
     if too_soon(d, "2959"):          # 날짜 자체가 지났으면 (다음 날 새벽 5시 반 뒤) 본 회차가 없어도 끝
         return True
     return bool(slots) and all(too_soon(d, h) for h in slots)

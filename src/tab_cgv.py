@@ -209,7 +209,8 @@ class CgvTab(ttk.Frame):
         self.later = U.autosave(self, [self.region, self.site, self.movie, self.screen, self.seats_n, self.rows,
                                        self.after_on, self.after_time, self.night_on, self.night_from, self.night_to,
                                        self.block, self.center, self.center_first, self.date_first, self.uid, self.pw,
-                                       self.save_login, self.beep, self.maxb, self.poll_sec, self.voucher]
+                                       self.save_login, self.beep, self.maxb, self.poll_sec, self.voucher,
+                                       self.late_on, self.late_min]
                                 + [v for t in self.tiers for v in t], self.save_form)
         self.after(150, self.poll)
 
@@ -351,6 +352,14 @@ class CgvTab(ttk.Frame):
         # 2026-12-18 깅이: 메가박스처럼 사 둔 IMAX 관람권으로 결제까지 (감시 목록의 모든 항목에 같이 적용)
         self.voucher = tk.BooleanVar(value=bool(s.get("voucher", False)))
         check(g, "IMAX 영화관람권으로 결제까지 자동 (0원일 때만, 안 되면 토스 QR)", self.voucher, 2)
+        # 2026-12-27 깅이: 상영 몇 분 전까지 잡을지. 관람권처럼 화면 값을 감시 목록의 모든 항목에 같이 쓴다 ([고른 것 바꾸기] 필요 없음)
+        fm = self.app.settings.get("cgv_form") or {}
+        self.late_on = tk.BooleanVar(value=bool(fm.get("late_on", False)))
+        self.late_min = tk.StringVar(value=str(fm.get("late_min") or "10"))
+        ttk.Checkbutton(g, text="상영 몇 분 전까지 잡기", variable=self.late_on, style="Card.TCheckbutton").grid(
+            row=3, column=0, sticky="w", pady=2)
+        ttk.Spinbox(g, from_=0, to=180, increment=5, textvariable=self.late_min, width=6).grid(row=3, column=1, sticky="w")
+        lab(g, "  끄면 30분 전까지. 20분 전부터 잡은 표는 CGV에서 취소가 안 돼요", 3, 2, True)
         # 소리 알림은 전부 꺼서 체크박스도 숨김 (2026-12-01)
 
     # ----- 목록 -----
@@ -551,9 +560,9 @@ class CgvTab(ttk.Frame):
                 "center_first": self.center_first.get(), "date_before_seat": self.date_first.get(),
                 "beep_on": self.beep.get(), "max_bookings": self.maxb.get(), "poll_sec": self.poll_sec.get(),
                 "login_id": self.uid.get(), "login_pw": self.pw.get(), "save_login": self.save_login.get(),
-                "voucher": self.voucher.get()}
+                "voucher": self.voucher.get(), "late_on": self.late_on.get(), "late_min": self.late_min.get()}
 
-    LOGIN_KEYS = ("login_id", "login_pw", "save_login", "voucher")   # 목록 항목마다 두지 않고 화면 값을 함께 쓰는 것
+    LOGIN_KEYS = ("login_id", "login_pw", "save_login", "voucher", "late_on", "late_min")   # 목록 항목마다 두지 않고 화면 값을 함께 쓰는 것
 
     def job_form(self):
         """지금 화면의 설정을 목록에 담을 모양으로 (로그인 정보는 뺌). 잘못된 값이면 알리고 None."""
@@ -596,7 +605,8 @@ class CgvTab(ttk.Frame):
                 ("결제 · 감시", [("결제", "IMAX 영화관람권으로 결제까지 (0원일 때만, 안 되면 토스 QR)" if self.voucher.get()
                               else "자리를 잡고 토스 QR을 텔레그램으로 보내요. 결제는 직접"),
                              ("끝나는 때", "끝내지 않고 계속" if n == "0" else f"결제 {n}건이면 이 항목 끝"),
-                             ("감시 간격", f"{f['poll_sec']}초"), ("소리 알림", "켜짐" if f["beep_on"] else "꺼짐")])], warns
+                             ("감시 간격", f"{f['poll_sec']}초"),
+                             ("잡는 마감", f"상영 {self.late_min.get() if self.late_on.get() else 30}분 전까지"), ("소리 알림", "켜짐" if f["beep_on"] else "꺼짐")])], warns
 
     def after_note(self):
         if self.jobs.items():

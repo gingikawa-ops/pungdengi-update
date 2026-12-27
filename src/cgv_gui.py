@@ -278,6 +278,14 @@ def build_settings(f, known_dates=(), old_signal=()):
         raise ValueError("감시 간격은 숫자로 적어주세요. 예) 1 또는 1.5")
     if poll_sec < 0.3:
         raise ValueError("감시 간격은 0.3초 이상으로 해주세요.")
+    no_cancel = None                    # 상영 몇 분 전까지 잡을지. 체크를 끄면 None = 기본 30분
+    if f.get("late_on"):
+        try:
+            no_cancel = int(str(f.get("late_min", "")).strip())
+        except ValueError:
+            raise ValueError("상영 몇 분 전까지 잡을지는 숫자로 적어주세요. 예) 10")
+        if not 0 <= no_cancel <= 180:
+            raise ValueError("상영 몇 분 전까지 잡을지는 0~180으로 적어주세요.")
     rows = "".join(ch for ch in f["row_priority"].upper() if ch.isalpha())
     if not rows:
         raise ValueError("열 우선순위를 적어주세요. 예) HGFIJE")
@@ -311,6 +319,6 @@ def build_settings(f, known_dates=(), old_signal=()):
             "time_tiers": tiers, "night_skip": night, "seats_n": seats_n, "row_priority": rows, "center_block": center_block,
             "center_seats": center, "center_first": bool(f["center_first"]),
             "date_before_seat": bool(f["date_before_seat"]), "beep_on": bool(f["beep_on"]),
-            "max_bookings": max_bookings, "poll_sec": poll_sec, "login_id": f["login_id"].strip(),
+            "max_bookings": max_bookings, "poll_sec": poll_sec, "no_cancel_min": no_cancel, "login_id": f["login_id"].strip(),
             "login_pw": f["login_pw"], "save_login": bool(f["save_login"]), "voucher": bool(f.get("voucher")),
             "direct_hold": True}   # 자리 바로 잡기: 12/18 실제 확인 뒤 항상 켬
