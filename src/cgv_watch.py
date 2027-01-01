@@ -2061,10 +2061,13 @@ CONFIRM_SHEET_JS = """
 """
 
 # 2027-01-01 스크린X관: 상영관 안내창(그림 + [확인])이 '결제 전 확인' 창 위에 남아 [결제하기]를 가려 결제 화면으로 못 갔다.
-# 누를 자리를 실제로 가리고 있는 창만, 그 창의 [확인]·[닫기]로 닫는다. 가리는 게 없으면 아무것도 안 한다.
-# 답: '' 안 가림 / 'closed' 닫기를 누름 / 'stuck' 가렸는데 닫을 버튼을 못 찾음 / 'none' [결제하기]가 안 보임
+# 누를 자리를 실제로 가리고 있는 창만 [확인]으로 닫는다. 가리는 게 없으면 아무것도 안 한다.
+# 14:43 LUX관: 안내창이 사라지는 사이(0.12초 뒤)에 한 번 더 눌러 예매 화면이 닫혔다 → 같은 버튼은 다시 안 누르고 사라지길 기다린다.
+# [닫기]는 예매 화면 자체를 닫는 버튼일 수 있어 누르지 않는다. 버튼이 여럿인 창도 건드리지 않는다.
+# 답: '' 안 가림 / 'closed' [확인]을 누름 / 'wait' 누른 창이 사라지는 중 / 'stuck' 가렸는데 안내창이 아님 / 'none' [결제하기]가 안 보임
 UNCOVER_PAY_JS = """
-() => {
+(first) => {
+  if (first) window.__pdClosed = new WeakSet();
   const vis = e => !!e.getClientRects().length && (!e.checkVisibility || e.checkVisibility({checkVisibilityCSS: true}));
   const pay = [...document.querySelectorAll('button')].filter(b => b.textContent.trim() === '결제하기' && vis(b)).pop();
   if (!pay) return 'none';
@@ -2072,31 +2075,36 @@ UNCOVER_PAY_JS = """
   const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
   if (!top || pay.contains(top) || top.contains(pay)) return '';
   for (let box = top; box && box !== document.body && !box.contains(pay); box = box.parentElement) {
-    const b = [...box.querySelectorAll('button')].filter(x => vis(x) && !x.disabled
-      && /^(확인|닫기)$/.test(x.textContent.trim())).sort((a, c) => (c.textContent.trim() === '확인') - (a.textContent.trim() === '확인'))[0];
-    if (b) { b.click(); return 'closed'; }
+    const all = [...box.querySelectorAll('button'), ...(box.tagName === 'BUTTON' ? [box] : [])].filter(vis);
+    if (!all.length) continue;                       // 어두운 배경 등: 버튼이 든 바깥 상자까지 올라간다
+    if (all.length !== 1 || all[0].textContent.trim() !== '확인') return 'stuck';
+    if (window.__pdClosed.has(all[0])) return 'wait';
+    if (all[0].disabled) return 'wait';
+    window.__pdClosed.add(all[0]);
+    all[0].click();
+    return 'closed';
   }
   return 'stuck';
 }
 """
 
 
-def uncover_pay(page, sec=2.0):
-    """'결제 전 확인' 창의 [결제하기]를 가리는 안내창을 닫습니다. 마지막 상태를 돌려줍니다."""
+def uncover_pay(page, sec=2.5):
+    """'결제 전 확인' 창의 [결제하기]를 가리는 안내창을 닫습니다. 아직 가려져 있으면 True."""
     st, n, end = "", 0, time.time() + sec
     try:
         while time.time() < end:
-            st = page.evaluate(UNCOVER_PAY_JS)
+            st = page.evaluate(UNCOVER_PAY_JS, st == "" and n == 0)
             if st == "closed":
                 n += 1
             elif st in ("", "none"):
                 break
-            page.wait_for_timeout(120)
+            page.wait_for_timeout(80)
     except Exception as e:
         st = str(e)[:60]
-    if n:
-        print(f"[{now()}] [결제하기]를 가리던 안내창을 닫았어요 ({n}번 누름" + (f", 아직 가려짐: {st})" if st else ")"))
-    return st
+    if n or st:
+        print(f"[{now()}] [결제하기]를 가리던 안내창 닫기: [확인] {n}번" + (f", 마지막 상태 {st}" if st else ", 다 닫혔어요"))
+    return st in ("closed", "wait", "stuck")
 
 
 EXCLUDE_LOCS = set()     # 실제 배치도에서 장애인석으로 확인된 좌석 (자동으로 채워짐)
