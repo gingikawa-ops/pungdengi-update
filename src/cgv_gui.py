@@ -77,6 +77,20 @@ def parse_hhmm(s):
     return s.zfill(4)
 
 
+def one_time(tiers):
+    """시간대 칸이 셋이던 때 적어 둔 값을 한 칸으로: 가장 이른 시작 ~ 가장 늦은 끝. 비운 끝은 '마지막까지'라 비운 채로."""
+    used = [(str(a).strip(), str(b).strip()) for a, b in tiers if str(a).strip() or str(b).strip()]
+    if not used:
+        return "", ""
+    key = lambda t: parse_hhmm(t) or ""
+    try:
+        lo = "" if any(not a for a, _ in used) else min((a for a, _ in used), key=key)
+        hi = "" if any(not b for _, b in used) else max((b for _, b in used), key=key)
+    except ValueError:
+        return used[0]
+    return lo, hi
+
+
 def only_after(tiers, f):
     """'이 시각 이후만'을 켰으면 그 전에 시작하는 시간을 시간대에서 뺀다. (그 시각 정각은 포함)"""
     if not f.get("after_on"):
@@ -318,7 +332,7 @@ def build_settings(f, known_dates=(), old_signal=()):
             "screen_keyword": f["screen_keyword"].strip(), "dates": dates, "signal_dates": signal,
             "time_tiers": tiers, "night_skip": night, "seats_n": seats_n, "row_priority": rows, "center_block": center_block,
             "center_seats": center, "center_first": bool(f["center_first"]),
-            "date_before_seat": bool(f["date_before_seat"]), "beep_on": bool(f["beep_on"]),
+            "date_before_seat": bool(f["date_before_seat"]), "prime_only": bool(f.get("prime_only")), "beep_on": bool(f["beep_on"]),
             "max_bookings": max_bookings, "poll_sec": poll_sec, "no_cancel_min": no_cancel, "login_id": f["login_id"].strip(),
             "login_pw": f["login_pw"], "save_login": bool(f["save_login"]), "voucher": bool(f.get("voucher")),
             "direct_hold": True}   # 자리 바로 잡기: 12/18 실제 확인 뒤 항상 켬

@@ -50,6 +50,7 @@ THEATERS = [
 
 # 회차 시간 우선순위 (시작 시각 "HHMM", 이 구간 밖 회차는 예매 안 함)
 #   1순위: 13:00 ~ 15:00 시작 / 2순위: 15:00 이후 시작
+PRIME_ONLY = False               # True면 프라임존이 있는 관(용산 4DX)에서 프라임존 좌석만. 프라임존이 없는 관에는 아무 영향 없음
 TIME_TIERS = [("1300", "1500"), ("1501", "2959")]
 # 새벽 회차 빼기: 이 구간 [시작, 끝)에 시작하는 회차는 예매 안 함 (CGV의 '2430' 같은 표기는 '0030'으로 보고 비교).
 # None 이면 끔. 2026-12-09 가원 님 요청, 기본 00:00~06:00
@@ -555,7 +556,7 @@ def current_settings():
         "night_skip": list(NIGHT_SKIP) if NIGHT_SKIP else None,
         "seats_n": SEATS_N, "row_priority": ROW_PRIORITY,
         "center_block": list(CENTER_BLOCK) if CENTER_BLOCK else None, "center_seats": list(CENTER_SEATS),
-        "center_first": CENTER_FIRST, "date_before_seat": DATE_BEFORE_SEAT,
+        "center_first": CENTER_FIRST, "date_before_seat": DATE_BEFORE_SEAT, "prime_only": PRIME_ONLY,
         "beep_on": BEEP_ON, "max_bookings": MAX_BOOKINGS, "poll_sec": POLL_SEC, "voucher": VOUCHER, "direct_hold": DIRECT_HOLD,
     }
 
@@ -575,6 +576,7 @@ def load_settings():
 
 def use_job(s):
     """설정 값을 프로그램 설정에 반영합니다 (감시 목록의 항목을 바꿀 때마다)."""
+    global PRIME_ONLY
     global THEATERS, MOVIE_KEYWORD, SCREEN_KEYWORD, DATES, SIGNAL_DATES, TIME_TIERS, SEATS_N, ROW_PRIORITY
     global CENTER_BLOCK, CENTER_SEATS, CENTER_FIRST, DATE_BEFORE_SEAT, BEEP_ON, MAX_BOOKINGS, ROTATION, POLL_SEC, NO_CANCEL_MIN
     global NIGHT_SKIP, VOUCHER, DIRECT_HOLD
@@ -589,6 +591,7 @@ def use_job(s):
     SEATS_N, ROW_PRIORITY = int(s["seats_n"]), s["row_priority"]
     CENTER_BLOCK = tuple(s["center_block"]) if s.get("center_block") else None
     CENTER_SEATS = tuple(s["center_seats"])
+    PRIME_ONLY = bool(s.get("prime_only"))      # 예전 설정엔 없음 → 꺼짐
     CENTER_FIRST, DATE_BEFORE_SEAT = bool(s["center_first"]), bool(s["date_before_seat"])
     BEEP_ON, MAX_BOOKINGS = bool(s["beep_on"]), int(s["max_bookings"])
     POLL_SEC = max(0.3, float(s.get("poll_sec", POLL_SEC)))
@@ -614,7 +617,7 @@ def apply_settings(s):
             saved["login_pw_enc"] = ""
     with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
         json.dump(saved, f, ensure_ascii=False, indent=2)
-    tiers = ", ".join(f"{i + 1}순위 {lo[:2]}:{lo[2:]}~" + (f"{hi[:2]}:{hi[2:]}" if hi < "2900" else "")
+    tiers = ", ".join(tier_name(i) + f"{lo[:2]}:{lo[2:]}~" + (f"{hi[:2]}:{hi[2:]}" if hi < "2900" else "")
                       for i, (lo, hi) in enumerate(TIME_TIERS))
     print(f"[{now()}] 설정: {THEATERS[0]['name']} / '{MOVIE_KEYWORD}' {SCREEN_KEYWORD or '(전체 상영관)'} / "
           f"{', '.join(d[4:6] + '/' + d[6:] for d in DATES)} / {tiers}"
@@ -623,7 +626,7 @@ def apply_settings(s):
           + (f" / {REST_HOURS[0][:2]}:{REST_HOURS[0][2:]}~{REST_HOURS[1][:2]}:{REST_HOURS[1][2:]} 쉬기" if REST_HOURS else "") + "\n"
           f"            좌석 {SEATS_N}연석, 열 {'>'.join(ROW_PRIORITY)}, "
           f"범위 {('%d~%d번' % CENTER_BLOCK) if CENTER_BLOCK else '자동(가운데 블럭)'}, "
-          f"정중앙 {','.join(map(str, CENTER_SEATS))}, 감시 간격 {POLL_SEC}초, 상영 {NO_CANCEL_MIN}분 전까지 잡음")
+          f"정중앙 {','.join(map(str, CENTER_SEATS))}, {'프라임존만, ' if PRIME_ONLY else ''}감시 간격 {POLL_SEC}초, 상영 {NO_CANCEL_MIN}분 전까지 잡음")
 CUR = {"site": None, "date": None}   # 지금 화면에 떠 있는 극장·날짜
 
 BASE = "https://cgv.co.kr"
@@ -682,6 +685,9 @@ async ({site, d, scns, seq, hold, pre_ms}) => {
   // 12/23: 좌석 600여 개를 객체로 돌려주면 Playwright가 값 하나하나를 포장해 옮기느라 0.07~0.2초가 더 걸렸다
   // (실제 크롬으로 잼: 같은 응답에 객체 91ms·느릴 땐 205ms, 글 22ms). 자리를 본 뒤 잡기 요청 직전 단계라 글(JSON)로 돌려주고
   // 파이썬에서 푼다. 값이 없는 칸은 예전처럼 None이 되게 null로 채운다.
+  // 프라임존: 용산 4DX E~I열 5~12번 40석이 좌석 종류 12 (영어 이름 10글자 = Prime Zone, 1/1 좌석표 원문). 이름에 '프라임'이 들어도 인정
+  const prime = x => x.stkndCd === '12' || /프라임|prime/i.test(String(x.stkndNm) + String(x.stkndExpoNm || '') + String(x.stkndEngExpoNm || ''));
+  const hasPrime = j.data.items[0].seats.some(prime);
   const seats = j.data.items[0].seats.map(x => ({
     sb: x.sbordNo, area: x.seatAreaNo, zone: x.szoneNo, no_s: String(x.seatNo),
     row: x.seatRowNm, no: +x.seatNo, loc: x.seatLocNo,
@@ -689,7 +695,8 @@ async ({site, d, scns, seq, hold, pre_ms}) => {
     lp: x.leftPwayYn, rp: x.rghtPwayYn,
     // 12/21: 결제 중(04) 자리에 임시 예매 번호 같은 게 딸려 오는지 알아 두려고 (확인용 기록에만 씀)
     raw4: x.seatStusCd === '04' ? {atkt: x.movAtktNo, sal: x.salNo, resv: x.resvSchdNo, ord: x.ordNo, trmn: x.trmnNo} : undefined,
-    wheel: wheel(x)
+    wheel: wheel(x),
+    plain: hasPrime && !prime(x)          // 프라임존이 있는 관의 일반석 (PRIME_ONLY면 안 잡음)
   }));
   return JSON.stringify({seats, held: await sent, early: early ? Math.round(early * 10) / 10 : 0, skipped},
                         (k, v) => v === undefined ? null : v);
@@ -1021,6 +1028,11 @@ def in_zone(name):
     return bool(blk) and blk[0] <= no <= blk[1]
 
 
+def tier_name(i):
+    """시간대가 여럿일 때만 '1순위 '처럼 붙인다 (2027-01-01부터 화면에서는 시간대를 하나만 적는다)."""
+    return f"{i + 1}순위 " if len(TIME_TIERS) > 1 else ""
+
+
 def time_tier(hhmm):
     """회차 시작 시각의 순위 (0 = 13~15시, 1 = 15시 이후). 예매 대상이 아니면 None."""
     for i, (lo, hi) in enumerate(TIME_TIERS):
@@ -1177,6 +1189,8 @@ def seat_groups(ok, n):
     by_row = {}
     for s in ok:
         if s["row"] not in ROW_PRIORITY or not CENTER_INFO.get(s["row"]):
+            continue
+        if PRIME_ONLY and s.get("plain"):
             continue
         lo, hi = CENTER_INFO[s["row"]]
         if lo <= s["no"] <= hi:
@@ -4670,7 +4684,7 @@ def main(chosen=None, jobs=None):
                     tried[sig] = tried.get(sig, 0) + 1
                     tier = time_tier(show["scnsrtTm"][:4])
                     lo, hi = TIME_TIERS[tier]
-                    reason = (f"{tier + 1}순위 {lo[:2]}:{lo[2:]}~" + (f"{hi[:2]}:{hi[2:]}" if hi < "2900" else "")
+                    reason = (f"{tier_name(tier)}{lo[:2]}:{lo[2:]}~" + (f"{hi[:2]}:{hi[2:]}" if hi < "2900" else "")
                               + f" · {SEATS_N}연석")
                     beep(3)
                     when = (f"{th['name']} {MOVIE_KEYWORD} {show.get('scnsNm') or SCREEN_KEYWORD} {int(show['scnYmd'][6:])}일 "

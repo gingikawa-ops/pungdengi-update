@@ -39,10 +39,11 @@ def tier_lines(f, warns):
         return [("시간", f"확인 필요: {e}")]
     rows, used = [], set()
     for i, (lo, hi) in enumerate(tiers, 1):
+        name = f"{i}순위" if len(tiers) > 1 else "시간대"
         a, b = to_min(lo), to_min(hi)
         if a > b:
-            rows.append((f"{i}순위", f"{clock(a)} ~ {clock(b)}"))
-            warns.append(f"{i}순위는 시작({clock(a)})이 끝({clock(b)})보다 늦어서 잡히는 회차가 없어요.")
+            rows.append((name, f"{clock(a)} ~ {clock(b)}"))
+            warns.append(f"{name}는 시작({clock(a)})이 끝({clock(b)})보다 늦어서 잡히는 회차가 없어요.")
             continue
         left = [m for m in range(a, b + 1) if m not in used]
         parts = []
@@ -56,7 +57,7 @@ def tier_lines(f, warns):
             text += "  (앞 순위와 겹쳐서 쓰이지 않아요)"
         elif len(left) < b - a + 1:
             text += "  → 앞 순위와 겹치는 시간을 빼면 " + ", ".join(span(x, y) for x, y in parts)
-        rows.append((f"{i}순위", text))
+        rows.append((name, text))
         used.update(left)
     if not rows:
         rows.append(("시간", "적은 시간대가 없어요."))

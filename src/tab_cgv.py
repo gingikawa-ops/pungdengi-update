@@ -194,9 +194,8 @@ class CgvTab(ttk.Frame):
         area = U.ScrollArea(body)
         area.pack(side="left", fill="both", expand=True)
         self.build_form(area.inner, s)
-        for (a, b), (x, y) in zip(self.tiers, fm.get("tiers", [])):
-            a.set(x)
-            b.set(y)
+        if "tiers" in fm:
+            self.put_time(fm["tiers"])
         for var, key in ((self.block, "center_block"), (self.center, "center_seats")):
             if key in fm:
                 var.set(fm[key])
@@ -208,10 +207,10 @@ class CgvTab(ttk.Frame):
         self.show_saved_map()
         self.later = U.autosave(self, [self.region, self.site, self.movie, self.screen, self.seats_n, self.rows,
                                        self.after_on, self.after_time, self.night_on, self.night_from, self.night_to,
-                                       self.block, self.center, self.center_first, self.date_first, self.uid, self.pw,
+                                       self.block, self.center, self.center_first, self.date_first, self.prime_only, self.uid, self.pw,
                                        self.save_login, self.beep, self.maxb, self.poll_sec, self.voucher,
                                        self.late_on, self.late_min]
-                                + [v for t in self.tiers for v in t], self.save_form)
+                                + [self.time_from, self.time_to], self.save_form)
         self.after(150, self.poll)
 
     # ----- 파일 -----
@@ -282,18 +281,16 @@ class CgvTab(ttk.Frame):
         for ev in ("<<ComboboxSelected>>", "<FocusOut>"):
             self.cb_movie.bind(ev, lambda e: self.draw_dates())
 
-        g = card("시간대 우선순위", "회차 시작 시각. 끝을 비우면 마지막 회차까지, 목록 밖 시간은 예매하지 않아요.")
-        self.tiers = []
-        saved = s.get("time_tiers", [])
-        for i in range(3):
-            lo, hi = saved[i] if i < len(saved) else ("", "")
-            a = tk.StringVar(value=f"{lo[:2]}:{lo[2:]}" if lo else "")
-            b = tk.StringVar(value=f"{hi[:2]}:{hi[2:]}" if hi and hi < "2900" else "")
-            lab(g, f"{i + 1}순위", i)
-            ttk.Entry(g, textvariable=a, width=8).grid(row=i, column=1, pady=2)
-            lab(g, "  ~", i, 2)
-            ttk.Entry(g, textvariable=b, width=8).grid(row=i, column=3)
-            self.tiers.append((a, b))
+        g = card("시간대", "회차 시작 시각. 끝을 비우면 마지막 회차까지, 이 밖의 시간은 예매하지 않아요.")
+        show = lambda t: f"{t[:2]}:{t[2:]}" if t else ""
+        lo, hi = self.gui.one_time([(show(a), show(b) if b < "2900" else "") for a, b in s.get("time_tiers", [])])
+        self.time_from, self.time_to = tk.StringVar(value=lo), tk.StringVar(value=hi)
+        box = ttk.Frame(g, style="Panel.TFrame")
+        box.grid(row=0, column=0, columnspan=6, sticky="w")
+        ttk.Label(box, text="시간 지정", style="Card.TLabel").pack(side="left")
+        ttk.Entry(box, textvariable=self.time_from, width=8).pack(side="left", padx=(8, 0))
+        ttk.Label(box, text=" ~ ", style="Card.TLabel").pack(side="left")
+        ttk.Entry(box, textvariable=self.time_to, width=8).pack(side="left")
         self.after_on, self.after_time = U.after_row(g, 3, self.app.settings.get("cgv_form") or {}, self.after_note)
         self.night_on, self.night_from, self.night_to = U.night_row(g, 4, self.app.settings.get("cgv_form") or {})
 
@@ -304,6 +301,7 @@ class CgvTab(ttk.Frame):
         self.block = tk.StringVar(value=f"{cb[0]}-{cb[1]}" if cb else "")
         self.center = tk.StringVar(value=",".join(str(x) for x in s.get("center_seats", [])))
         self.center_first = tk.BooleanVar(value=s.get("center_first", True))
+        self.prime_only = tk.BooleanVar(value=(self.app.settings.get("cgv_form") or {}).get("prime_only", False))
         self.date_first = tk.BooleanVar(value=s.get("date_before_seat", False))
         lab(g, "연석 수", 0)
         ttk.Spinbox(g, from_=1, to=4, textvariable=self.seats_n, width=6).grid(row=0, column=1, sticky="w")
@@ -314,14 +312,15 @@ class CgvTab(ttk.Frame):
             ttk.Entry(g, textvariable=v, width=18).grid(row=i, column=1, sticky="w")
             lab(g, "  " + h, i, 2, True)
         check(g, "정중앙 자리를 열 순서보다 먼저 (끄면 열 순서가 먼저)", self.center_first, 4)
-        check(g, "같은 시간 순위면 좌석보다 앞 날짜를 먼저", self.date_first, 5)
+        check(g, "좌석보다 앞 날짜를 먼저", self.date_first, 5)
+        check(g, "프라임존만 예매 (용산 4DX관. 프라임존이 없는 관에는 영향 없어요)", self.prime_only, 6)
         self.prefs = U.SeatPrefs(self.app, "cgv")
         ttk.Button(g, text="이 관의 내 좌석으로 저장", command=self.save_hall).grid(
-            row=6, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(6, 0))
+            row=7, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(6, 0))
         self.btn_map = ttk.Button(g, text="상영관 좌석 배치 보기", command=self.show_map)
-        self.btn_map.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.btn_map.grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.map_lbl = ttk.Label(g, style="CardSub.TLabel", font=("Consolas", 9), justify="left")
-        self.map_lbl.grid(row=7, column=0, columnspan=4, sticky="w")
+        self.map_lbl.grid(row=8, column=0, columnspan=4, sticky="w")
 
         g = card("함께 감시할 목록", "비워 두면 위 설정 하나만, 담아 두면 담은 것을 모두 감시해요. 위쪽이 먼저예요.")
         self.jobs = U.JobList(g, self.app, "cgv_jobs", self.job_form, self.put_form, self.job_name,
@@ -553,11 +552,12 @@ class CgvTab(ttk.Frame):
     def form(self):
         return {"site_no": self.site_no(), "theater_name": self.site.get(), "dates": set(self.picked),
                 "movie_keyword": self.movie.get(), "screen_keyword": self.screen.get(),
-                "tiers": [(a.get(), b.get()) for a, b in self.tiers], "seats_n": self.seats_n.get(),
+                "tiers": [(self.time_from.get(), self.time_to.get())], "seats_n": self.seats_n.get(),
                 "after_on": self.after_on.get(), "after_time": self.after_time.get(),
                 "night_on": self.night_on.get(), "night_from": self.night_from.get(), "night_to": self.night_to.get(),
                 "row_priority": self.rows.get(), "center_block": self.block.get(), "center_seats": self.center.get(),
                 "center_first": self.center_first.get(), "date_before_seat": self.date_first.get(),
+                "prime_only": self.prime_only.get(),
                 "beep_on": self.beep.get(), "max_bookings": self.maxb.get(), "poll_sec": self.poll_sec.get(),
                 "login_id": self.uid.get(), "login_pw": self.pw.get(), "save_login": self.save_login.get(),
                 "voucher": self.voucher.get(), "late_on": self.late_on.get(), "late_min": self.late_min.get()}
@@ -593,7 +593,7 @@ class CgvTab(ttk.Frame):
         hall = f["screen_keyword"].strip()
         movie = D.movie_rows(f, titles, warns)
         time = D.tier_lines(f, warns) + D.after_rows(f) + D.night_rows(f)
-        time.append(("같은 순위면", "앞 날짜를 좌석보다 먼저" if f["date_before_seat"] else "좋은 좌석을 먼저 (날짜는 그다음)"))
+        time.append(("여러 자리면", "앞 날짜를 좌석보다 먼저" if f["date_before_seat"] else "좋은 좌석을 먼저 (날짜는 그다음)"))
         n = str(f["max_bookings"]).strip()
         if n == "0":
             warns.append("결제 건수가 0(계속)이라, 결제를 마쳐도 이 항목을 계속 예매하려고 해요. 한 번만 예매하려면 1로 바꾸세요.")
@@ -601,7 +601,8 @@ class CgvTab(ttk.Frame):
                 ("영화 · 상영관", movie + [("상영관", hall or "전체 관")]),
                 ("시간", time),
                 ("좌석", D.seat_rows(f, f["row_priority"], f["center_block"], f["center_seats"], warns,
-                                   self.book.get(f["site_no"], hall))),
+                                   self.book.get(f["site_no"], hall))
+                 + [("프라임존만", "켜짐 (프라임존이 있는 관에서, 위 열·번호 안의 프라임존 자리만)" if f.get("prime_only") else "꺼짐")]),
                 ("결제 · 감시", [("결제", "IMAX 영화관람권으로 결제까지 (0원일 때만, 안 되면 토스 QR)" if self.voucher.get()
                               else "자리를 잡고 토스 QR을 텔레그램으로 보내요. 결제는 직접"),
                              ("끝나는 때", "끝내지 않고 계속" if n == "0" else f"결제 {n}건이면 이 항목 끝"),
@@ -611,6 +612,11 @@ class CgvTab(ttk.Frame):
     def after_note(self):
         if self.jobs.items():
             self.status.add("감시 목록에 담아 둔 항목은 [고른 것 바꾸기]를 눌러야 '이후만 예매'가 바뀌어요.")
+
+    def put_time(self, tiers):
+        lo, hi = self.gui.one_time(tiers)
+        self.time_from.set(lo)
+        self.time_to.set(hi)
 
     def put_form(self, f):
         """목록의 설정을 화면으로."""
@@ -629,9 +635,8 @@ class CgvTab(ttk.Frame):
                        (self.center_first, "center_first"), (self.date_first, "date_before_seat"),
                        (self.beep, "beep_on"), (self.maxb, "max_bookings"), (self.poll_sec, "poll_sec")):
             var.set(f[k])
-        for (a, b), (x, y) in zip(self.tiers, f["tiers"]):
-            a.set(x)
-            b.set(y)
+        self.prime_only.set(f.get("prime_only", False))
+        self.put_time(f["tiers"])
         self.on_site()
         self.show_saved_map()
 
