@@ -241,7 +241,7 @@ def seat_map(page, site_no, screen_kw):
         show = next((x for x in day_shows(page, site_no, d)
                      if hall_match(screen_kw, x.get("scnsNm"))), None)
         if show:
-            seats = api(page, f"/api/v1/booking/searchIfSeatData?coCd=A420&siteNo={site_no}&scnYmd={show['scnYmd']}"
+            seats = api(page, f"/api/v1/booking/searchIfSeatData?coCd=A420&siteNo={show.get('siteNo') or site_no}&scnYmd={show['scnYmd']}"
                               f"&scnsNo={show['scnsNo']}&scnSseq={show['scnSseq']}")["items"][0]["seats"]
             try:
                 learned = learn_hall(seats)

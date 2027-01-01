@@ -308,7 +308,7 @@ class QuickCount:
 
     def url(self, site):
         x = max(self.rows, key=lambda v: str(v.get("scnsrtTm")))       # 가장 늦은 회차로 묻는다 (지난 회차로 묻지 않게)
-        return (f"/api/v1/booking/searchAtktAdncSeatInfo?coCd=A420&siteNo={site}&scnYmd={x['scnYmd']}&scnsNo={x['scnsNo']}"
+        return (f"/api/v1/booking/searchAtktAdncSeatInfo?coCd=A420&siteNo={x.get('siteNo') or site}&scnYmd={x['scnYmd']}&scnsNo={x['scnsNo']}"
                 f"&scnSseq={x['scnSseq']}&dblfrRpsntYn={x.get('dblfrRpsntYn') or 'N'}&cxprdYn={x.get('cxprdYn') or 'N'}"
                 f"&hotdlYn={x.get('hotdlYn') or 'N'}&movNo={x['movNo']}")
 
@@ -359,20 +359,26 @@ class QuickCount:
         if self.fail >= 3:
             self.off(why)
 
+    def mine(self, x):
+        """우리가 보는 관의 줄인가 (용산 상영표엔 관 번호가 겹치는 씨네드쉐프 용산 회차도 섞여 온다)."""
+        me = self.rows[0]
+        return (x.get("scnYmd") == me["scnYmd"] and x.get("scnsNo") == me["scnsNo"]
+                and (x.get("siteNo") or me.get("siteNo")) == (me.get("siteNo") or x.get("siteNo")))
+
     def on_quick(self, text, took):
         """작은 요청의 답을 받았을 때. 켜져 있으면 상영표 줄 모양(남은 수만 새것, _quick 표시)으로 돌려주고, 아니면 None."""
         j = {}
         try:
             j = json.loads(text)["data"]
             got = {str(x["scnSseq"]): int(x["movbktCnt"]) for x in j["atktScnSseqList"]
-                   if x.get("scnYmd") == self.rows[0]["scnYmd"] and x.get("scnsNo") == self.rows[0]["scnsNo"]}
+                   if self.mine(x)}
         except Exception:
             got = {}
         ext = {}                      # 같이 딸려 온 상영표 줄에서 회차 → (frtmpSeatCnt, mvSeatCnt, frSeatCnt). 모양이 다르면 빈 채로 둔다
         if QUICK_HELD and got and not self.held_stop:
             try:
                 for x in j["atktNewScnSseqList"]["data"]:
-                    if x.get("scnYmd") == self.rows[0]["scnYmd"] and x.get("scnsNo") == self.rows[0]["scnsNo"]:
+                    if self.mine(x):
                         a, b, c = str(x.get("frtmpSeatCnt")), str(x.get("mvSeatCnt")), str(x.get("frSeatCnt"))
                         if a.isdigit() and b.isdigit() and c.isdigit():
                             ext[str(x["scnSseq"])] = (a, b, int(c))
@@ -629,7 +635,7 @@ CINEMA_URL = BASE + "/cnm/movieBook/cinema"
 SEAT_JS = """
 async ({site, d, scns, seq, hold, pre_ms}) => {
   let t0 = performance.now();
-  const k = d + '_' + scns + '_' + seq;
+  const k = site + '_' + d + '_' + scns + '_' + seq;     // 극장 번호까지 같아야 같은 회차 (1/1: 용산과 씨네드쉐프 용산이 같은 관 번호를 씀)
   // 12/24: 남은 수 답을 받은 자리에서 이 회차 좌석표를 먼저 청해 뒀으면(API_PRE_JS) 그 답을 이어 받는다 (요청을 또 보내지 않음)
   const pre = window.__pdSeatPre;
   window.__pdSeatPre = null;
@@ -1693,7 +1699,7 @@ async ({url, pre}) => {
         const j = JSON.parse(text);
         const list = pre.small ? j.data.atktScnSseqList : j.data;
         const num = v => /^\\d+$/.test(String(v)) ? Number(v) : NaN;
-        const row = seq => list.find(x => x.scnYmd === pre.d && x.scnsNo === pre.scns && String(x.scnSseq) === seq);
+        const row = seq => list.find(x => (!x.siteNo || x.siteNo === pre.site) && x.scnYmd === pre.d && x.scnsNo === pre.scns && String(x.scnSseq) === seq);
         const fr = pre.rows.map(w => {
           const x = row(w.seq);
           if (!x) return NaN;
@@ -1705,7 +1711,7 @@ async ({url, pre}) => {
           const ch = pre.rows.map((w, i) => ({w, fr: fr[i]})).filter(o => o.fr !== o.w.known);
           const o = ch.find(o => o.fr > o.w.known) || ch[0];
           if (o) {
-            const k = pre.d + '_' + pre.scns + '_' + o.w.seq;
+            const k = pre.site + '_' + pre.d + '_' + pre.scns + '_' + o.w.seq;
             window.__pdSeatPre = {k, t: performance.now(),
               p: fetch(`/api/v1/booking/searchIfSeatData?coCd=A420&siteNo=${pre.site}&scnYmd=${pre.d}&scnsNo=${pre.scns}&scnSseq=${o.w.seq}`,
                        {credentials: 'include', signal: AbortSignal.timeout(8000)})
@@ -2054,6 +2060,45 @@ CONFIRM_SHEET_JS = """
 () => /결제 전 확인해 주세요/.test(document.body.innerText)
 """
 
+# 2027-01-01 스크린X관: 상영관 안내창(그림 + [확인])이 '결제 전 확인' 창 위에 남아 [결제하기]를 가려 결제 화면으로 못 갔다.
+# 누를 자리를 실제로 가리고 있는 창만, 그 창의 [확인]·[닫기]로 닫는다. 가리는 게 없으면 아무것도 안 한다.
+# 답: '' 안 가림 / 'closed' 닫기를 누름 / 'stuck' 가렸는데 닫을 버튼을 못 찾음 / 'none' [결제하기]가 안 보임
+UNCOVER_PAY_JS = """
+() => {
+  const vis = e => !!e.getClientRects().length && (!e.checkVisibility || e.checkVisibility({checkVisibilityCSS: true}));
+  const pay = [...document.querySelectorAll('button')].filter(b => b.textContent.trim() === '결제하기' && vis(b)).pop();
+  if (!pay) return 'none';
+  const r = pay.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  if (!top || pay.contains(top) || top.contains(pay)) return '';
+  for (let box = top; box && box !== document.body && !box.contains(pay); box = box.parentElement) {
+    const b = [...box.querySelectorAll('button')].filter(x => vis(x) && !x.disabled
+      && /^(확인|닫기)$/.test(x.textContent.trim())).sort((a, c) => (c.textContent.trim() === '확인') - (a.textContent.trim() === '확인'))[0];
+    if (b) { b.click(); return 'closed'; }
+  }
+  return 'stuck';
+}
+"""
+
+
+def uncover_pay(page, sec=2.0):
+    """'결제 전 확인' 창의 [결제하기]를 가리는 안내창을 닫습니다. 마지막 상태를 돌려줍니다."""
+    st, n, end = "", 0, time.time() + sec
+    try:
+        while time.time() < end:
+            st = page.evaluate(UNCOVER_PAY_JS)
+            if st == "closed":
+                n += 1
+            elif st in ("", "none"):
+                break
+            page.wait_for_timeout(120)
+    except Exception as e:
+        st = str(e)[:60]
+    if n:
+        print(f"[{now()}] [결제하기]를 가리던 안내창을 닫았어요 ({n}번 누름" + (f", 아직 가려짐: {st})" if st else ")"))
+    return st
+
+
 EXCLUDE_LOCS = set()     # 실제 배치도에서 장애인석으로 확인된 좌석 (자동으로 채워짐)
 
 
@@ -2365,6 +2410,7 @@ def pay_with_toss(page, reason, seat_line, n=None):
     except Exception:
         pass
     check_seat_taken_modal(page)           # 다른 고객이 먼저 잡은 자리면 바로 놓치고 감시로
+    uncover_pay(page)                      # 상영관 안내창이 위에 남아 있으면 닫고 누른다
     sheet_btn = page.get_by_role("button", name="결제하기", exact=True).last
     try:
         sheet_btn.click(timeout=5000)      # Playwright 클릭: 버튼이 멈춰 있고 보일 때까지 기다렸다가 누름
@@ -2372,7 +2418,10 @@ def pay_with_toss(page, reason, seat_line, n=None):
         check_seat_taken_modal(page)       # 클릭이 안 된 이유가 '이미 예매 중' 안내창이면 다시 누르지 않음
         print(f"\n[{now()}] 안내창 [결제하기] 클릭 실패 → 바로 한 번 더 눌러요: {str(e)[:80]}")
         sheet_btn = page.get_by_role("button", name="결제하기", exact=True).last
-        sheet_btn.click(timeout=3000, force=True)   # 다시 찾아서 상태 확인 없이 바로 클릭
+        if uncover_pay(page):               # 끝내 못 치우면 마우스는 가린 창에 눌리므로 버튼에 직접
+            sheet_btn.evaluate("b => b.click()", timeout=3000)
+        else:
+            sheet_btn.click(timeout=3000, force=True)   # 다시 찾아서 상태 확인 없이 바로 클릭
     try:
         page.wait_for_url("**/mpy/**", timeout=15000)
     except Exception:
@@ -2888,9 +2937,20 @@ def watch_cust(page):
 PRE_HELD = [None]        # 좌석표를 받자마자 크롬 안에서 보낸 잡기 요청의 답 (SEAT_JS의 held)
 
 
+def show_site(show):
+    """이 회차의 극장 번호. 용산 상영표에는 '씨네드쉐프 용산'(P013) 회차도 섞여 오는데 관 번호는 용산(0013) 것과 겹친다.
+    (2027-01-01: LUX관 30석을 0013으로 물어 204석짜리 1관 좌석표를 받고, 1관 자리를 잡았다)"""
+    return str(show.get("siteNo") or THEATERS[0]["site_no"])
+
+
+def raw_key(show, d=None):
+    """창 안에 둔 좌석표(__pdSeatRaw·__pdSeatPre)의 이름. SEAT_JS·API_PRE_JS의 k와 같아야 한다."""
+    return f"{show_site(show)}_{d or show['scnYmd']}_{show.get('scnsNo')}_{show.get('scnSseq')}"
+
+
 def hold_body(show):
     """잡기 요청에서 좌석을 뺀 나머지"""
-    return {"coCd": "A420", "bymd": "", "mbltNo": "", "siteNo": THEATERS[0]["site_no"], "scnYmd": show["scnYmd"],
+    return {"coCd": "A420", "bymd": "", "mbltNo": "", "siteNo": show_site(show), "scnYmd": show["scnYmd"],
             "scnsNo": show["scnsNo"], "scnSseq": str(show["scnSseq"]), "movAtktNo": "", "custNo": CUST[0],
             "cusgdCd": CUSGD[0], "nmbrCrtfNo": "", "smsCrtfSno": "", "sachlCd": "10", "atktChnlCd": "03",
             "sachlTypCd": "01", "rtctlScopCd": "08"}
@@ -2951,12 +3011,12 @@ def direct_hold(page, show, seats):
     raw = None
     try:
         raw = page.evaluate("k => (window.__pdSeatRaw && window.__pdSeatRaw.get(k)) || null",
-                            f"{show['scnYmd']}_{show['scnsNo']}_{show['scnSseq']}")
+                            raw_key(show))
     except Exception:
         pass
     until = str(data.get("seatTempPrmpLimitDt") or "")
     HELD[0] = {"locs": {s["loc"] for s in seats}, "resp": res["text"], "raw": raw, "until": until, "names": names,
-               "seq": str(show["scnSseq"]), "scns": str(show["scnsNo"])}
+               "seq": str(show["scnSseq"]), "scns": str(show["scnsNo"]), "site": show_site(show)}
     bmark(f"바로 잡기({res.get('ms')}ms)")
     print(f"[{now()}] ⚡ (바로 잡기) {names} → 잡았어요 ({res.get('ms')}ms"
           + (f", {until[8:10]}:{until[10:12]}:{until[12:14]}까지" if len(until) >= 14 else "") + ") → 화면을 이어 가요")
@@ -2999,7 +3059,8 @@ def held_routes(page, on):
             resp = route.fetch()
             j = json.loads(resp.text())
             for x in j.get("data") or []:
-                if str(x.get("scnSseq")) == h["seq"] and str(x.get("scnsNo")) == h["scns"] and x.get("frSeatCnt") is not None:
+                if (str(x.get("scnSseq")) == h["seq"] and str(x.get("scnsNo")) == h["scns"]
+                        and str(x.get("siteNo") or h["site"]) == h["site"] and x.get("frSeatCnt") is not None):
                     x["frSeatCnt"] = str(int(x["frSeatCnt"]) + len(h["locs"]))
             return route.fulfill(status=resp.status, content_type="application/json", body=json.dumps(j, ensure_ascii=False))
         except Exception:
@@ -3718,7 +3779,7 @@ def main(chosen=None, jobs=None):
                     rows.append({"seq": str(x["scnSseq"]), "known": known[key], "off": off})
                 if not rows or (small and any(q.offset(k) is None for k in q.full)):
                     return None
-                return {"site": th["site_no"], "d": d, "scns": q.rows[0]["scnsNo"], "small": bool(small),
+                return {"site": show_site(q.rows[0]), "d": d, "scns": q.rows[0]["scnsNo"], "small": bool(small),
                         "need": list(q.full), "rows": rows}
             except Exception:
                 return None
@@ -4257,7 +4318,7 @@ def main(chosen=None, jobs=None):
                     order = show_order(shows, known, d)
                     pk = st.pop("pre_key", None)
                     if pk:      # 크롬이 좌석표를 먼저 청해 둔 회차부터 본다 (다른 회차가 '숨은 잡기'로 앞에 끼면 그 좌석표를 못 쓰고 요청이 1번 늘어서)
-                        order = sorted(order, key=lambda v: f"{d}_{v.get('scnsNo')}_{v.get('scnSseq')}" != pk)
+                        order = sorted(order, key=lambda v: raw_key(v, d) != pk)
                     for x in order:
                         hhmm = x["scnsrtTm"][:4]
                         tier = time_tier(hhmm)
@@ -4326,7 +4387,7 @@ def main(chosen=None, jobs=None):
                             fast = bool(groups and DIRECT_HOLD and not DIRECT_OFF[0] and CUST[0] and not relogin.on)
                             PRE_HELD[0] = None
                             got = json.loads(page.evaluate(SEAT_JS, {
-                                "site": site, "d": d, "scns": x["scnsNo"], "seq": x["scnSseq"], "pre_ms": PRE_SEAT_MAX_MS,
+                                "site": show_site(x), "d": d, "scns": x["scnsNo"], "seq": x["scnSseq"], "pre_ms": PRE_SEAT_MAX_MS,
                                 "hold": {"groups": groups, "body": hold_body(x)} if fast else None}))
                             seats, held = got["seats"], got.get("held")
                             early = (got.get("early") or 0) / 1000       # 좌석표를 먼저 청해 둔 덕에 번 시간(초)
@@ -4378,7 +4439,7 @@ def main(chosen=None, jobs=None):
                             if raw_kind not in RAW_SAVED and not pick:     # 잡을 자리가 있을 땐 원문 남기기(0.1초쯤)를 미룬다
                                 dump_raw(raw_kind, page.evaluate(
                                     "(k) => (window.__pdSeatRaw && window.__pdSeatRaw.get(k)) || ''",
-                                    f"{d}_{x['scnsNo']}_{x['scnSseq']}"))
+                                    raw_key(x, d)))
                             if guess or not quick:       # 작은 요청 차례에 '결제 중 수'가 없는 건 당연한 일이라 적지 않는다
                                 held_check(st, guess, len(now04), f"{int(d[6:])}일 {hhmm[:2]}:{hhmm[2:]}")
                             if quick and f_ok:
