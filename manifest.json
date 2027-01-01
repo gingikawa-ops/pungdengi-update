@@ -1,10 +1,10 @@
 {
- "version": "2027-01-01 14:51 80e7a47",
- "commit": "28fc7a8c6fa905496962857750e6c2035314b517",
+ "version": "2027-01-01 14:57 e44b230",
+ "commit": "f2135bf113407783089ef88eec45bbf2a94f7738",
  "files": {
   "icon.ico": "12d74aba7d35b1da9318d36c3f6b5731a32bcaf9c81c6d3f1161a5fd0b1d086f",
   "src/app_main.py": "fe4cf318180eb05e015c8e1e301492524b726fa5ac427d4738ab1da5876440f8",
-  "src/cgv_gui.py": "2ad0fd0cc1c29cbaaf8170d7fbc8ec0c2a9d3cca69db2a5508fca48d6067dfc6",
+  "src/cgv_gui.py": "7ffbb61d1577ae64827d0d34e350dd83540fd2c80f59d858ac2e535978c57808",
   "src/cgv_seats.json": "6efddbfaaeaf5e2a9626357f1fdb644fca8347cddb356efad77e72c6fa19fb44",
   "src/cgv_theaters.json": "0cab62597bf6b6855d0cc38189b7b6dffbc5c40422ba8f08de5648c24e75af16",
   "src/cgv_watch.py": "1e59c97c79e3db96c526270d7e9ebb67d2d105d230346173cbee68d885e24e6f",
@@ -18,7 +18,7 @@
   "src/popcon_core.py": "aaf03252a51fc41d4711cadd15b4beb941c8ec54ee8c4596c48ab53f692168e8",
   "src/self_update.py": "906c107f3fe6ab0e7b3b0b4b21c6c19ae9ac0a93c70e3e83705ff2a38960173d",
   "src/snap.py": "8b749b95f4affef0b3f1f1c2e41ca94ec1d7ecd5e59d33ef2dc6cd2f97868ccc",
-  "src/tab_cgv.py": "f3eabb1f283fb5d9f4d8b8448b231552d1a95c233155b6b14e213e5fd810f2eb",
+  "src/tab_cgv.py": "c9c30681ec487e69854bd9b883f16f2efec4d12f5ebc55966663411ef1bba4b0",
   "src/tab_mega.py": "de3e3d5bd1018a5446e4a587d4224dd9c93948f650f6efd0af993336cbabd429",
   "src/tab_naver.py": "b8cee655f69ea7405f635a5790a217cc921ea88c2514f453d0792e1ca3070079",
   "src/tab_popcon.py": "1e85ee68a3e2900f4354009a01b8c28a1fe00dcd4d2634e75ed9e59c38998870",
