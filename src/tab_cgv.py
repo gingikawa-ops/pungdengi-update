@@ -313,7 +313,9 @@ class CgvTab(ttk.Frame):
             lab(g, "  " + h, i, 2, True)
         check(g, "정중앙 자리를 열 순서보다 먼저 (끄면 열 순서가 먼저)", self.center_first, 4)
         check(g, "좌석보다 앞 날짜를 먼저", self.date_first, 5)
-        check(g, "프라임존만 예매 (용산 4DX관. 프라임존이 없는 관에는 영향 없어요)", self.prime_only, 6)
+        ttk.Checkbutton(g, text="프라임존만 예매 (용산 4DX관. 켜면 열과 번호도 프라임존으로 바뀌어요)", variable=self.prime_only,
+                        style="Card.TCheckbutton", command=self.on_prime).grid(row=6, column=0, columnspan=4, sticky="w", pady=2)
+        self.before_prime = None        # 체크하기 전 열·번호·정중앙 (체크를 풀면 되돌린다)
         self.prefs = U.SeatPrefs(self.app, "cgv")
         ttk.Button(g, text="이 관의 내 좌석으로 저장", command=self.save_hall).grid(
             row=7, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(6, 0))
@@ -491,7 +493,35 @@ class CgvTab(ttk.Frame):
             self.put_seats(h, keep_rows=True)
             self.status.add("좌석 배치를 저장하고, 허용 좌석과 정중앙을 이 관의 가운데로 맞췄어요.")
 
+    def on_prime(self):
+        """'프라임존만 예매'를 누르면 열·번호·정중앙을 프라임존에 맞추고, 풀면 누르기 전 값으로 되돌린다."""
+        prime = self.gui.prime_seats(self.site_no(), self.screen.get())
+        if not prime:
+            return
+        seats = (self.rows, self.block, self.center)
+        now = tuple(v.get() for v in seats)
+        if self.prime_only.get():
+            self.before_prime = (self.site_no(), self.screen.get(), now)
+            new, msg = prime, f"좌석을 프라임존({prime[0][0]}~{prime[0][-1]}열 {prime[1]}번)에 맞췄어요."
+        else:
+            old, self.before_prime = self.before_prime, None
+            if not old or old[:2] != (self.site_no(), self.screen.get()) or now != prime:
+                return                  # 그 사이 다른 관을 골랐거나 직접 고친 값은 그대로 둔다
+            new, msg = old[2], "좌석을 프라임존으로 맞추기 전 값으로 되돌렸어요."
+        for v, x in zip(seats, new):
+            v.set(x)
+        if self.jobs.items():
+            msg += " 감시 목록에 담아 둔 항목은 [고른 것 바꾸기]를 눌러야 바뀌어요."
+        self.status.add(msg)
+
     def fill_seats(self):
+        """고른 관의 좌석 값을 채우고, '프라임존만'이 켜져 있으면 프라임존으로 맞춘다."""
+        self.fill_hall()
+        self.before_prime = None
+        if self.prime_only.get():
+            self.on_prime()
+
+    def fill_hall(self):
         """고른 관의 좌석 값을 채운다: 내가 저장한 것 → 학습된 추천값."""
         self.show_saved_map()
         mine = self.prefs.get(self.site_no(), self.screen.get().strip())

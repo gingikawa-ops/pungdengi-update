@@ -77,6 +77,11 @@ def parse_hhmm(s):
     return s.zfill(4)
 
 
+def prime_seats(site_no, hall):
+    """프라임존이 있는 관이면 그 (열 순서, 번호 범위, 정중앙), 없으면 None. 용산 4DX관에만 있다 (2027-01-01 깅이 확인, 좌석표 좌석 종류 12)."""
+    return ("EFGHI", "5-12", "8,9") if site_no == "0013" and "4DX" in (hall or "").upper() else None
+
+
 def one_time(tiers):
     """시간대 칸이 셋이던 때 적어 둔 값을 한 칸으로: 가장 이른 시작 ~ 가장 늦은 끝. 비운 끝은 '마지막까지'라 비운 채로."""
     used = [(str(a).strip(), str(b).strip()) for a, b in tiers if str(a).strip() or str(b).strip()]
