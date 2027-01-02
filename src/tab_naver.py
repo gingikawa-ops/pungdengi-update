@@ -385,7 +385,26 @@ class NaverTab(ttk.Frame):
         if not self.want_day.get().strip():
             messagebox.showerror("원하는 날짜·시간", "시간을 고른 날짜가 없어요.\n날짜를 누르고 그 날짜에 노릴 시간을 골라 주세요.")
             return False
+        # 46차: 지난 오픈 때 쓰던 날짜(12/18)가 그대로 남아 있으면 1월엔 '올해 12월'로 알고 조용히 못 잡는다 → 시작 전에 막는다
+        old = self.stale_days()
+        if old and len(old) == len(core.parse_days(self.want_day.get())):       # (일부만 지난 날이면 남은 날로 그대로 한다)
+            messagebox.showerror("원하는 날짜", f"원하는 날짜 {', '.join(old)}은(는) 지난 오픈 때 쓰던 날짜예요.\n\n"
+                                            "[예약 가능한 날]을 이번 기간(예: 1/8~1/15)으로 바꾸고\n원하는 날짜와 시간을 다시 골라 주세요.")
+            return False
         return True
+
+    def stale_days(self, today=None):
+        """원하는 날짜 중 이미 지난 날(지난 60일 안)인 것들. 네이버 예약은 몇 주 앞만 열려서 반년 뒤 같은 날짜일 수는 없다."""
+        today, out = today or datetime.date.today(), []
+        for m, d in core.parse_days(self.want_day.get()):
+            for y in (today.year, today.year - 1):
+                try:
+                    if m and 0 < (today - datetime.date(y, int(m), int(d))).days <= 60:
+                        out.append(f"{m}/{d}")
+                        break
+                except ValueError:
+                    pass
+        return out
 
     def open_time_ok(self, last):
         """오픈 날짜를 잘못 두면(지난 시험 날짜·다른 날) 오픈 순간을 통째로 놓친다 → 크게 어긋나면 한 번 묻는다 (17차).

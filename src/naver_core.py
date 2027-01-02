@@ -348,12 +348,34 @@ def measure_offset(log=None, seconds=3.0, fine=7):
     coarse = best
     if fine and best[1] < 0.3:
         try:
-            best = _refine_offset(best, samples, fine) or best
+            # 46차: 정밀 맞춤이 처음 값보다 정확할 때만 쓴다 (12/14 14:42 실제: ±0.046초를 ±0.374초로 덮어썼다)
+            fined = _refine_offset(best, samples, fine)
+            best = fined if fined and fined[1] <= coarse[1] else coarse
         except Exception:
             best = coarse
     if log:
         log(f"네이버 서버시간 맞춤: 내 PC보다 {best[0]:+.3f}초 (오차 약 ±{best[1]:.3f}초, 표본 {len(samples)}개"
             + (f", 정밀 맞춤 전 ±{coarse[1]:.3f}초" if best is not coarse else "") + ")")
+    return best
+
+
+CLOCK_DRIFT = 3e-5         # PC 시계가 1초에 어긋나는 정도(넉넉히): 오래된 측정값일수록 이만큼 덜 믿는다 (1시간 0.1초)
+
+
+def best_offset(hist, now=None):
+    """46차: 잰 값들 [(차이, 오차, 잰 때의 time(), 그때의 perf_counter())] 중 지금 가장 믿을 만한 (차이, 오차).
+    12/14 실제: 오픈 1분 전엔 네이버가 붐벼 ±0.588초로 재졌는데, 18분 전에 ±0.046초로 잰 값을 버리고 그걸 써서 약 0.1초 어긋났다.
+    그 사이 윈도우가 시계를 조금 고쳤으면(time()과 perf_counter()의 벌어짐) 그만큼 차이 값을 옮기고, 0.5초 넘게 벌어졌으면
+    (시계를 크게 고침·절전) 그 전에 잰 값은 안 쓴다. 마지막에 잰 값은 늘 후보."""
+    wall, perf = now or (time.time(), time.perf_counter())
+    best = None
+    for i, (off, err, w0, p0) in enumerate(hist):
+        shift = (wall - w0) - (perf - p0)
+        if abs(shift) > 0.5 and i < len(hist) - 1:
+            continue
+        cand = (off - shift, err + CLOCK_DRIFT * max(0.0, perf - p0))
+        if best is None or cand[1] < best[1]:
+            best = cand
     return best
 
 
@@ -421,7 +443,7 @@ QUEUE_NO_RE = re.compile(r"(?:나의\s*대기\s*순서|대기\s*순번|앞에)\s
 GATE_RE = re.compile(r"대기\s*순번을\s*발급|예약하기를\s*눌러")
 GATE_BTN_RE = re.compile(r"^\s*예약하기\s*$")
 GATE_RES_KO = {"clicked": "초록 → 누름", "grey": "회색", "none": "아직 안 그려짐", "no": "입구 아님", "ready": "초록",
-               "errpage": "오류 화면 (단추 없음)"}
+               "errpage": "오류 화면 (단추 없음)", "held": "초록 → 정시에 누르려고 준비"}
 # 12/11 실수 찾기 훈련(가짜 서버에 사이트 오류를 넣어 봄)에서 찾은 것: 붐빌 때 사이트가 '일시적인 오류' 안내를 띄우면
 #   - 입구가 오류 화면이면 '단추가 아직 안 그려짐'으로 알고 6초를 기다렸다 (5.8초 늦게 누름)
 #   - 순번 발급이 오류면 '누른 요청이 아직 안 끝남'으로 알고 15초를 기다렸다 (18초 늦게 누름)
@@ -560,6 +582,15 @@ APOLLO_REFETCH_JS = """async (only) => {
   return {why: 'nodata', n: sq.length};
 }"""
 GATE_RETRY_SEC = 0.5      # (12/14 실제 오픈 뒤 2.5→0.5: 누름이 안 먹었으면 바로 다시)  입구 [예약하기]를 누른 뒤 아직 입구 화면이면 이만큼 지나서 다시 누른다 (그 사이 다시 누르면 순번을 또 받을 수 있음)
+# 46차(12/14 15:00 실제 기록을 다시 봄): 단추가 오픈 1~2초 전에 이미 초록이었고, 그때 누른 세 번(-1.44·-0.70·-0.43초)은 모두 0.4~0.7초 뒤
+# 입구 화면으로 되돌아왔다. 반면 오픈 1초 전에 연 그 화면의 단추를 오픈 뒤 사람이 누르자 새로고침 없이 순번을 받았다.
+# → 초록이 미리 켜졌으면 손가락만 얹어 두고 정시(서버 시각)에 누른다. 창마다 조금씩 늦게 눌러 시계가 조금 틀려도 하나는 맞게 한다.
+# 셋째를 0.4초로 둔 까닭: 서버가 정시보다 조금 늦게 받기 시작하면 셋 다 함께 되돌아와 0.5~1초를 잃는다 (경쟁 판 4601. 모의 계산으로 고름)
+GATE_HOLD_OFFS = (0.03, 0.12, 0.40)  # 정시 + 이만큼(초): 첫째·둘째·셋째 창 (시계 오차가 크면 더 벌린다, gate_slot)
+GATE_PROBE_MIN = 1.5      # 오픈까지 이보다 많이 남았으면 창 하나만 한 번 미리 눌러 본다 (혹시 미리 받아 주면 그게 가장 빠름, 되돌아와도 정시 전에 다시 준비됨)
+GATE_BLANK_SEC = 1.5      # 입구 화면이 하얗게 빈 채 기다리는 요청도 없으면 이만큼 뒤 다시 연다 (12/14 엣지: 100초 넘게 빈 화면에 멈춤)
+GATE_BLANK_QUIET = 0.6    # 마지막 요청이 끝난 뒤 이만큼 계속 비어 있어야 흰 화면으로 본다
+OFFSET_OK = 0.06          # 서버시간 오차가 이보다 크면 오픈 1분 전에 더 잰다
 OPEN_WAIT_SEC = 60        # 대기열도 예약창도 안 보일 때 기다리는 시간
 OPEN_RELOADS = 15         # 아직 '예약오픈'일 때 새로고침하는 횟수
 PLAIN_GRACE = 5           # 로그인용 창을 연 뒤 닫힘을 살피기 시작할 때까지(초)
@@ -2239,6 +2270,8 @@ class Worker(threading.Thread):
         self.pages = []  # (이름, page)
         self.pw, self.pw_lock = None, None
         self.offset = 0.0
+        self.offset_err = 0.05  # 서버시간 차이의 오차(초)
+        self.off_hist = []      # 잰 값들 (best_offset)
         self.running = threading.Event()
         self.plain_at = 0.0
         self.plain = []   # 로그인용으로 연 평범한 창 (이름, 프로세스)
@@ -2254,6 +2287,10 @@ class Worker(threading.Thread):
         self.page_ok_from = 0.0      # 열린 화면을 계속 본 구간의 시작
         self.ticket_read = {}  # 창 이름 → 다음에 남은 시간을 읽을 시각
         self.ticket_renew = {}  # 창 이름 → 입장권이 끝나 새로 연 시각 (연달아 열지 않게)
+        self.gate_open_ts = None  # 오픈 시각(서버). 예약 대기 중에만 있음: 초록이 미리 켜지면 이때 맞춰 누른다 (46차)
+        self.gate_holds = {}   # 창 이름 → (정시 뒤 몇 초, 누르기 작업)
+        self.gate_probe = None # 오픈 전에 미리 눌러 본 창 이름 (한 번만)
+        self.gate_green = None # 오픈 전에 초록을 처음 본 입구 화면이 열린 때 (이 뒤에 연 화면도 초록일 것)
         self.gate_tries = {}   # 창 이름 → [예약하기]를 누른 횟수 (홀수 번째 다시 누르기는 진짜 클릭으로)
         self.pre_load = {}     # 창 이름 → (보낸 때, 오픈 전 새로고침 작업, 보낸 서버 시각 글자): 응답이 아직 안 왔으면 버리지 않는다
         self.pre_took = []     # 오픈 전 새로고침 응답에 걸린 초 (붐빈 정도 → 오픈런 첫 창을 그만큼 일찍)
@@ -2547,6 +2584,9 @@ class Worker(threading.Thread):
             if name in self.queued or name in self.gate_at:     # 새로고침하면 순서를 잃을 수 있다
                 res.append(f"{name} 대기열이라 건너뜀")
                 continue
+            if name in self.gate_holds and not self.gate_holds[name][1].done():
+                res.append(f"{name} 초록 단추를 준비해 둬서 건너뜀")
+                continue
             if "nid.naver.com" in page.url:     # 로그인 화면: 사람이 입력 중일 수 있어 새로고침하지 않는다 (14차)
                 res.append(f"{name} 로그인 화면이라 건너뜀")
                 continue
@@ -2592,8 +2632,13 @@ class Worker(threading.Thread):
     async def press_gate(self, name, page, wait=0.0):
         """대기열 입구('예약하기를 눌러 대기순번을 발급받으세요')면 [예약하기]를 누른다. 눌렀으면 True.
         wait초 동안은 화면 안에서 10ms마다 보다가 단추가 초록이 되는 순간 바로 누른다 (새로고침 없이 바뀌는 경우)."""
-        last = self.gate_at.get(name, 0)
         self.track_net(page)
+        await self.gate_bounced(name, page)
+        h = self.gate_holds.get(name)
+        if h and not h[1].done():
+            page._gate_res = "held"
+            return False        # 정시에 누르려고 준비 중 → 그 작업이 누른다
+        last = self.gate_at.get(name, 0)
         # 누른 뒤에 보낸 요청 중 아직 응답이 없는 것 (오래된 것·누르기 전 것은 빼고)
         # 12/14 실제 오픈: 예전엔 누른 뒤의 '모든' 요청(화면이 그리는 다른 요청 포함)을 순번 요청으로 봐서, 누름이 안 먹었는데도
         # 15초 동안 다시 안 눌렀다. 이제 누른 직후 0.5초 안에 보낸 요청만 본다 (그게 순번 발급 요청).
@@ -2628,13 +2673,14 @@ class Worker(threading.Thread):
         if kind == "queue":
             return False
         tries = self.gate_tries.get(name, 0)
+        holding = self.gate_waits(name)     # 오픈 전이라 지금 누르지 않고 정시에 맞춰 눌러야 하면 True
         # 어떤 방식으로 누를지: 처음은 화면 안 클릭. 눌렀는데 아무 일도 없었으면(사이트가 화면 안 클릭을 안 받을 때 대비) 방식을 바꾼다.
         # 순번 발급 '오류' 안내 뒤엔 직전과 같은 방식 (직전 누르기가 요청을 보냈다는 뜻). 12/13 훈련: 예전엔 횟수로만 번갈아
         # 오류 뒤 첫 다시 누르기가 진짜 클릭(창 상태 묻기+마우스, 약 0.1초 더)이 됐다. 같은 방식으로 오류가 3번 이어지면
         # (화면 안 클릭을 오류로 막는 사이트일 수도 있어) 그때는 방식을 바꾼다.
         last_real, same = getattr(page, "_gate_real", False), getattr(page, "_gate_same", 0)
         info, clicked_by = None, None
-        if tries == 0:
+        if tries == 0 or holding:
             # 12/14 실제 오픈: 진짜 네이버 입구가 화면 안 누름(e.click())을 무시해 세 창 모두 순번을 못 받았다 → 처음부터 진짜 마우스 클릭
             real, same = True, 0
         elif err and same < 2:
@@ -2657,7 +2703,12 @@ class Worker(threading.Thread):
                     except Exception:
                         info = None
                     res = "ready"
-                if res == "ready" and info:
+                if res == "ready" and info and self.gate_open_ts and time.time() + self.offset < self.gate_open_ts:
+                    self.gate_green = min(self.gate_green or info[3], info[3])
+                if res == "ready" and info and (holding or self.gate_waits(name)):     # (기다리는 사이 정시가 가까워졌을 수 있어 다시 봄)
+                    if self.gate_hold(name, page, info):
+                        res = "held"
+                elif res == "ready" and info:
                     try:
                         # 단추 가운데를 바로 진짜 마우스로 누른다 (Playwright 단추 찾기·확인 단계 없이: 약 0.05초 → 0.01초).
                         # 창이 가려지거나 최소화돼도 된다 (화면 그리기 주기를 기다리지 않음)
@@ -2700,10 +2751,18 @@ class Worker(threading.Thread):
                 self.trace.mark(name, "입구 회색")
         if res != "clicked":
             return False                # 입구가 아님 / 아직 회색(안 열림) → 원래대로 새로고침
+        if self.gate_open_ts and time.time() + self.offset < self.gate_open_ts and self.gate_probe is None:
+            self.gate_probe = name      # 오픈 전에 미리 눌러 본 창 (되돌아오면 나머지는 정시에)
+        self.gate_pressed(name, page, tries, real, same, info, clicked_by)
+        return True
+
+    def gate_pressed(self, name, page, tries, real, same, info, clicked_by):
+        """입구 [예약하기]를 누른 뒤의 기록 (press_gate와 정시 누르기가 함께 씀)."""
         first = name not in self.gate_at
         self.gate_at[name] = time.time()
         self.gate_tries[name] = tries + 1
         page._gate_real, page._gate_same = real, same
+        page._gate_doc = info[3] if info else None      # 누른 화면이 열린 때 (되돌아온 새 화면인지 가리려고)
         # 12/14 20:52 가원 님: 입구 [예약하기]를 누를 때마다 걸린 시간을 남긴다 (다음에 피드백용). '🎫 입구 기록' 줄로 찾으면 됨
         tm = ""
         if real and info:
@@ -2724,6 +2783,133 @@ class Worker(threading.Thread):
                 self.log(f"{name}: [예약하기]를 눌렀더니 로그인 화면이 떠요. 로그인이 풀렸어요 → 다른 창의 로그인을 복사해 볼게요 "
                          f"(안 되면 이 창에서 직접 로그인하세요).")
         asyncio.ensure_future(login_check())
+
+    def gate_slot(self, k):
+        """정시에 누를 k번째 창이 정시 뒤 몇 초에 누를지. 서버시간 오차가 크면 창 사이를 더 벌린다.
+        첫 창도 0.03초는 늦춘다: 시계가 0.01초만 빠르거나 서버가 0.01초만 늦게 열어도 '아직'으로 되돌아와 0.5~1초를 잃는다 (46차)."""
+        e = min(0.4, max(0.0, self.offset_err))
+        return (GATE_HOLD_OFFS[0], max(GATE_HOLD_OFFS[1], min(0.3, 0.6 * e)), max(GATE_HOLD_OFFS[2], min(0.6, 1.5 * e)))[min(k, 2)]
+
+    def gate_waits(self, name):
+        """지금 초록이어도 누르지 말고 정시에 맞춰 눌러야 하면 True (46차)."""
+        ts = self.gate_open_ts
+        if not ts:
+            return False
+        left = ts - (time.time() + self.offset)
+        if left <= 0:
+            return False
+        if any(waiting_kind(p.url) == "queue" for _, p in self.pages if not p.is_closed()):
+            return False        # 미리 누른 창이 벌써 순번을 받음 → 나머지도 바로
+        return not (left >= GATE_PROBE_MIN and self.gate_probe is None)     # 시간이 넉넉하면 한 창만 한 번 미리 눌러 본다
+
+    def gate_hold(self, name, page, info):
+        """초록 단추에 마우스를 얹어 두고 정시(서버 시각)에 누르는 작업을 켠다. 켰으면 True."""
+        used = {v[0] for n, v in self.gate_holds.items() if n != name and not v[1].done()}
+        k = next((i for i in range(len(self.pages) + 1) if i not in used), 0)
+        self.gate_holds[name] = (k, asyncio.ensure_future(self.gate_on_time(name, page, info, k)))
+        return True
+
+    async def gate_on_time(self, name, page, info, k):
+        """gate_hold의 작업. 정시에 눌렀으면 True. 화면이 바뀌었거나 못 누르면 False → 예전 길(새로고침)로."""
+        ts, off = self.gate_open_ts, self.gate_slot(k)
+        self.log(f"{name}: 🎯 [예약하기]가 오픈 전에 벌써 초록이에요 → 새로고침하지 않고 정시에 바로 눌러요 (정시 +{off:.2f}초).")
+        if self.trace:
+            self.trace.mark(name, "초록 준비")
+        try:
+            await page.mouse.move(info[0], info[1])
+            # 0.15초 전에 그 화면·그 단추가 그대로 초록인지 한 번 더 본다 (좌표도 다시)
+            if not await self.wait_until(ts + off - 0.15):
+                return False
+            res = await asyncio.wait_for(page.evaluate(GATE_JS, [True, GATE_RE.pattern, 50, True, ERR_RE.pattern]), 1.0)
+            if not (isinstance(res, str) and res.startswith("ready|")) or waiting_kind(page.url) != "gate":
+                self.log(f"{name}: 정시에 누르려던 단추가 없어졌어요 ({GATE_RES_KO.get(res, res)}) → 평소처럼 새로고침해서 눌러요.")
+                return False
+            _, gx, gy, t_ok, t_org, t_seen = res.split("|")
+            info = (float(gx), float(gy), int(t_ok) / 1000, int(t_org) / 1000, int(t_seen) / 1000)
+            await page.mouse.move(info[0], info[1])
+            if not await self.wait_until(ts + off):
+                return False
+            at = time.time() + self.offset
+            await page.mouse.down()
+            await page.mouse.up()
+        except Exception as e:
+            self.log(f"{name}: 정시에 못 눌렀어요 ({e.__class__.__name__}) → 평소처럼 해요.")
+            return False
+        self.log(f"{name}: 🎯 정시 누름 · 서버시간 {datetime.datetime.fromtimestamp(at):%H:%M:%S.%f}"[:-3]
+                 + f" (정시 {at - ts:+.3f}초, 서버시간 오차 약 ±{self.offset_err:.3f}초)")
+        if self.trace:
+            self.trace.note(name, "입구 단추: 정시에 누름")
+            self.trace.mark(name, "입구 누름")
+        self.gate_pressed(name, page, self.gate_tries.get(name, 0), True, 0, info, "마우스")
+        self.queued[name] = None
+        self.ui.q.put(("queue", dict(self.queued)))
+        return True
+
+    async def green_coming(self, page):
+        """방금 연 입구 화면이 아직 그려지는 중이고, 그보다 먼저 연 다른 창이 벌써 초록이면 True → 오픈 새로고침으로 버리지 않는다.
+        (46차 경쟁 판: 정시에 새로 열면 그리기 0.7~1.9초를 처음부터 다시 기다렸다). 회색이 보이거나 오래 비어 있으면 False."""
+        if not self.gate_green or waiting_kind(page.url) != "gate":
+            return False
+        try:
+            org, age, drawn = await asyncio.wait_for(page.evaluate(
+                "() => [performance.timeOrigin / 1000, performance.now() / 1000, "
+                "!!document.querySelector('button.btn_booking, button[data-nlog-area=\"bok_waiting.booking\"]')]"), 0.15)
+        except Exception:
+            return False
+        return not drawn and org >= self.gate_green and age < GATE_BLANK_SEC
+
+    async def gate_bounced(self, name, page):
+        """누른 뒤 순번 화면이 아니라 입구 화면이 새로 열렸으면(되돌아옴) 이 창을 '아직 안 누른 창'으로 되돌린다. 되돌렸으면 True.
+        12/14 실제: 되돌아온 뒤에도 '순번을 기다리는 창'으로 알고 아무것도 안 했다 (크롬은 초록 단추 앞에서, 엣지는 빈 화면에서)."""
+        last = self.gate_at.get(name)
+        if not last or getattr(page, "_nav_at", 0.0) <= last or waiting_kind(page.url) != "gate":
+            return False
+        try:
+            doc, age = await asyncio.wait_for(page.evaluate("() => [performance.timeOrigin / 1000, performance.now() / 1000]"), 0.5)
+        except Exception:
+            return False        # 화면이 바뀌는 중 → 다음 차례에
+        old, org = getattr(page, "_gate_doc", None), time.time() - age      # org: 지금 화면이 열린 때
+        if (abs(doc - old) < 0.02) if old else (org <= last - 0.02):
+            return False        # 같은 화면에서 주소만 바뀐 것 (화면 열린 때끼리 견줌: 그 사이 윈도우가 시계를 고쳐도 맞게)
+        self.gate_at.pop(name, None)
+        self.gate_tries.pop(name, None)
+        self.queued.pop(name, None)
+        self.ui.q.put(("queue", dict(self.queued)))
+        page._gate_back_at = org
+        early = bool(self.gate_open_ts) and last + self.offset < self.gate_open_ts
+        self.log(f"{name}: ↩ [예약하기]를 눌렀는데 {org - last:.2f}초 뒤 입구 화면으로 되돌아왔어요"
+                 + (f" (오픈 {self.gate_open_ts - last - self.offset:.2f}초 전에 누름: 아직 안 받아 줌) → 정시에 맞춰 다시 눌러요." if early
+                    else " → 초록이 보이는 대로 다시 눌러요."))
+        if self.trace:
+            self.trace.note(name, "입구로 되돌아옴")
+        return True
+
+    async def gate_blank(self, name, page):
+        """입구 화면이 하얗게 비어 있으면(글자 없음, 기다리는 요청도 없음) 다시 연다. 다시 열었으면 True."""
+        try:
+            n, age, done = await asyncio.wait_for(page.evaluate(
+                "() => [(document.body ? document.body.innerText : '').trim().length, performance.now() / 1000, document.readyState === 'complete']"), 0.5)
+        except Exception:
+            return False
+        now = time.time()
+        pend = not done or any(now - t0 < 15 for t0 in list(getattr(page, "_net_reqs", {}).values()))
+        if n or pend or getattr(page, "_blank_doc", 0.0) < now - age - 0.05:
+            page._blank_doc = now       # 이때부터 '조용한데 비어 있음'을 잰다 (글자가 있거나, 요청이 오가거나, 새로 연 화면이면 다시)
+        # 자료가 막 도착해 그려지기 직전(0.02초)에 비었다고 보고 다시 열면 순번을 통째로 늦춘다 (경쟁 판 4602) → 0.6초 이어질 때만
+        quiet = now - page._blank_doc >= GATE_BLANK_QUIET
+        if n or age < (GATE_BLANK_SEC if quiet else GATE_RENDER_MAX) or now - getattr(page, "_blank_at", 0.0) < GATE_BLANK_SEC:
+            return False
+        page._blank_at = now
+        self.log(f"{name}: 입구 화면이 {age:.1f}초째 비어 있어요(흰 화면) → 다시 열어요.")
+        if self.trace:
+            self.trace.note(name, "빈 입구 화면 → 다시 열기")
+        for d in (self.gate_at, self.gate_tries, self.queued):
+            d.pop(name, None)
+        page._gate_back_at = now        # 방금 새로 연 화면 (바로 또 새로고침하지 않게)
+        try:
+            await page.reload(wait_until="commit", timeout=10000)
+        except Exception as e:
+            self.log(f"{name}: 다시 열기 실패 ({e.__class__.__name__}) → 다음 차례에 다시 해요.")
         return True
 
     @staticmethod
@@ -2747,6 +2933,11 @@ class Worker(threading.Thread):
         if getattr(page, "_net_on", False):
             return
         page._net_on, page._net_reqs = True, {}
+
+        def nav(f, pg=page):
+            if f.parent_frame is None:
+                pg._nav_at = time.time()        # 화면(주소)이 마지막으로 바뀐 때 (입구로 되돌아왔는지, gate_bounced)
+        page.on("framenavigated", nav)
 
         def up(r, pg=page):
             if r.resource_type in ("fetch", "xhr"):
@@ -2892,6 +3083,9 @@ class Worker(threading.Thread):
                 self.queued[name] = None
                 self.ui.q.put(("queue", dict(self.queued)))
             return True, None
+        if (waiting_kind(page.url) == "gate" and getattr(page, "_gate_res", None) in ("none", "no") and not getattr(page, "_crashed", 0)
+                and not getattr(page, "_captcha", False) and await self.gate_blank(name, page)):
+            return False, None
         if waiting_kind(page.url) == "gate" and name not in self.queued:
             return False, None      # 입구 화면(아직 안 누름)은 대기열이 아니다 → 글자를 다시 읽지 않는다 (한 번에 2~5ms 아낌)
         hit, no = await self.queue_state(page)
@@ -4234,6 +4428,14 @@ class Worker(threading.Thread):
         오픈 전 새로고침의 응답이 아직 안 왔으면 새로 보내지 않고 그 응답을 기다린다: 붐벼서 서버가 정시 뒤에 처리하면
         열린 화면(초록 입구·대기열)을 받는데, 새로 보내면 그 요청을 버리고 줄 맨 뒤로 간다 (모의 실험: 서버 처리 2~3초일 때
         입구 누르기 중간값 1.98 → 1.35초, 2.24 → 1.82초)."""
+        await self.gate_bounced(name, page)     # 미리 눌렀다가 입구로 되돌아온 창이면 대기열이 아니다 (46차)
+        h = self.gate_holds.get(name)
+        if h and not h[1].done():
+            self.log(f"{name}: 초록 단추를 준비해 뒀어요 → 오픈 새로고침 대신 정시에 눌러요.")
+            try:
+                await h[1]
+            except Exception:
+                pass
         if name in self.queued or name in self.gate_at:
             self.log(f"{name}: 대기열이라 오픈 새로고침은 건너뛰어요.")
             return "", 0.0, time.time()
@@ -4241,6 +4443,9 @@ class Worker(threading.Thread):
             # 로그인 화면: 새로 열면 사람이 입력하던 로그인이 사라진다 → 그대로 두고, 아래 고리에서 다른 창의 로그인을 복사하거나
             # 사람이 로그인하길 기다린다 (14차)
             self.log(f"{name}: 아직 로그인 화면이라 오픈 새로고침은 건너뛰어요 (다른 창 로그인을 복사하거나 로그인을 기다려요).")
+            return "", 0.0, time.time()
+        if await self.green_coming(page):
+            self.log(f"{name}: 방금 연 입구 화면이 그려지는 중이고 다른 창은 벌써 초록이에요 → 버리지 않고 그려지는 대로 눌러요.")
             return "", 0.0, time.time()
         pre = self.pre_load.get(name)
         if pre and not pre[1].done():
@@ -4621,6 +4826,7 @@ class Worker(threading.Thread):
                 if not won and not open_mode and ((te is not None and time.time() > te) or (te is None and time.time() - blocked_since >= 60)):
                     await self.goto_gate(name, page, "다시 열림")
                 blocked_since = None
+            wk = None
             try:
                 if blocked_since is not None:
                     raise LookupError       # 막힌 화면에서는 찾지 않고 아래에서 원래 주소로 다시 연다
@@ -4637,6 +4843,8 @@ class Worker(threading.Thread):
                 # 12/14 15:26 취소표 기록: 입구 화면이 막 열려 단추가 아직 안 그려졌는데(0초 기다림) 못 누르고 달력 새로고침을
                 # 3번씩 실패한 뒤 10초 만에 눌렀다. 입구 화면이면 단추가 그려져 초록이 될 때까지(최대 GATE_RENDER_MAX초) 화면 안에서 보다가 바로 누른다.
                 gwait = GATE_RENDER_MAX if (wk == "gate" and not open_mode and name not in self.gate_at) else 0.0
+                if gwait and getattr(page, "_gate_res", None) == "grey":
+                    gwait = min(1.0, interval)      # 회색인 걸 봤으면 오래 기다려도 그대로 → 새로고침 간격대로 다시 연다 (46차)
                 hit, _ = await self.update_queue(name, page, gwait)
                 if wk is None and in_queue and q_host and not hit and name in self.queued:
                     # 대기 주소(waiting.booking…)에서 예약 화면으로 넘어왔으면 글자가 그려지기 전이라도 입장한 것
@@ -5077,10 +5285,20 @@ class Worker(threading.Thread):
                 # 2026-12-04 11:45 '오후 2:30': 데이터에 보이고 화면 클릭까지 1.6초 → [다음] 뒤 이미 회색.
                 # 열린 날짜 목록이 바뀔 때 한 번만이라 평소 새로고침 간격은 그대로다.
                 end, rush = time.time(), False
+            if open_mode and waiting_kind(page.url) == "gate" and name not in self.queued:
+                # 46차: 새로고침 응답이 간격보다 오래 걸렸으면 end가 벌써 지나 아래 고리를 건너뛴다 → 막 열린 입구를 보지도 않고
+                # 또 새로고침했다 (경쟁 판 4608: 순번 310 → 11208). 한 번은 단추를 보고 정한다.
+                end = max(end, time.time() + 0.06)
             gate_hit = False
             while self.running.is_set() and (open_mode or self.caught is None) and time.time() < end:
                 if getattr(page, "_crashed", 0):
                     break
+                if name in self.queued:     # 정시 누르기 작업이 눌렀음 → 새로고침하지 않고 차례를 기다린다
+                    break
+                if name in self.gate_holds and not self.gate_holds[name][1].done():
+                    end = max(end, time.time() + 0.05)
+                    await asyncio.sleep(0.02)
+                    continue
                 if waiting_kind(page.url) == "gate" and name not in self.queued:
                     # 대기순번 발급 화면: 새로고침을 기다리는 동안에도 [예약하기]가 초록이 되는 순간 바로 누른다
                     # (화면 안에서 10ms마다 봄, 요청 없음. 예전엔 파이썬에서 0.1초마다 여러 번 물어봤다)
@@ -5104,9 +5322,13 @@ class Worker(threading.Thread):
                 await asyncio.sleep(min(0.05, max(0.0, end - time.time())))
             if not self.running.is_set() or (self.caught is not None and not open_mode) or page.is_closed():
                 break
-            if gate_hit:
+            if gate_hit or name in self.queued:
                 in_queue = True
                 continue        # 순번을 받았으니 새로고침하지 않고 위에서 차례를 기다린다
+            if getattr(page, "_gate_back_at", 0.0) > cycle_at:
+                # 눌렀다가 되돌아왔거나 흰 화면이라 다시 연 입구 화면: 그때 새로고침한 것과 같다 (방금 열린 화면을 또 새로고침하지 않게, 46차)
+                cycle_at = page._gate_back_at
+                continue
             if await self.captcha_seen(name, page):
                 await asyncio.sleep(0.5)        # 보안문자를 사람이 푸는 중 → 새로고침하지 않고 기다린다
                 continue
@@ -5127,7 +5349,7 @@ class Worker(threading.Thread):
                 u = page.url
                 if not blocked_page(u) and (("/items/" in u and "/request" not in u) or "waiting.booking" in u):
                     # 1) 가벼운 새로고침 (예약 화면이고, 전체 새로고침할 차례가 아니고, 최근에 계속 실패하지 않았으면)
-                    if ("/items/" in u and not open_mode and not force_full and time.time() >= soft_off_until
+                    if ("/items/" in u and waiting_kind(u) is None and not open_mode and not force_full and time.time() >= soft_off_until
                             and time.time() - last_full < SOFT_FULL_EVERY and name not in self.queued):
                         t = time.time()
                         sched = await self.soft_refresh(page, want_months)
@@ -5144,7 +5366,12 @@ class Worker(threading.Thread):
                                          f"{SOFT_FAIL_BACKOFF // 60}분 동안 전체 새로고침으로 해요.")
                     # 2) 안 됐거나 전체 새로고침할 차례면 기존 방식
                     #    (12/14 16:01: 확인하는 사이 입구로 넘어갔으면 새로고침하지 않는다 → 위에서 바로 [예약하기])
-                    if sched is None and waiting_kind(page.url) == "gate":
+                    #    46차: '확인하는 사이 넘어온 입구'만이다. 처음부터 입구였는데 단추가 회색이거나 오류 화면이면 새로고침해야 초록이 된다.
+                    #    12/14 16:15(#81)부터는 입구면 무조건 안 해서, 정시에 회색이던 창이 끝까지 회색 화면만 봤다 (가짜 서버: 60초 동안 0번)
+                    gres = getattr(page, "_gate_res", None)
+                    if sched is None and waiting_kind(page.url) == "gate" and (
+                            wk != "gate" or (not open_mode and gres in ("none", "err")
+                                             and time.time() - getattr(page, "_nav_at", 0.0) < GATE_RENDER_MAX)):
                         refresh_how, refresh_s = "입구로 넘어감", time.time() - cycle_at
                     elif sched is None:
                         t = time.time()
@@ -6422,17 +6649,27 @@ class Worker(threading.Thread):
         self.pre_took.clear()
         self.gate_at.clear()
         self.gate_tries.clear()
+        self.gate_holds.clear()
+        self.gate_open_ts, self.gate_probe, self.gate_green = targets[-1].timestamp(), None, None
         keep_awake(True)
         watcher = asyncio.ensure_future(self.watch_queue(targets[0].timestamp(), targets[-1].timestamp()))
         try:
             await self._schedule(targets, cfg, watcher)
         finally:
             watcher.cancel()
+            self.gate_open_ts = None
             self.hot = False
             if self.trace:
                 self.trace.stop("오픈런·대기를 마침")
             self.running.clear()
             keep_awake(False)
+
+    def keep_offset(self, off, err, log=None):
+        """잰 서버시간 차이를 더하고, 지금까지 잰 값 중 가장 정확한 것을 쓴다 (46차: 예전엔 늘 마지막 값)."""
+        self.off_hist = (getattr(self, "off_hist", None) or [])[-60:] + [(off, err, time.time(), time.perf_counter())]
+        self.offset, self.offset_err = best_offset(self.off_hist)
+        if log and abs(self.offset - off) >= 0.005:
+            log(f"방금 잰 값(±{err:.3f}초)보다 앞서 잰 값이 더 정확해서 그걸 써요: 내 PC보다 {self.offset:+.3f}초 (오차 약 ±{self.offset_err:.3f}초)")
 
     async def sync_safe(self, tries=3):
         """서버시간 맞추기. 인터넷이 잠깐 느리거나 끊겨 실패해도 시작이 통째로 멈추지 않게 몇 번 더 해 보고,
@@ -6441,7 +6678,8 @@ class Worker(threading.Thread):
         loop = asyncio.get_running_loop()
         for i in range(tries):
             try:
-                self.offset, _ = await loop.run_in_executor(None, measure_offset, self.log)
+                off, err = await loop.run_in_executor(None, measure_offset, self.log)
+                self.keep_offset(off, err, self.log)
                 self.ui.q.put(("offset", self.offset))
                 return True
             except Exception as e:
@@ -6463,6 +6701,10 @@ class Worker(threading.Thread):
     async def _schedule(self, targets, cfg, watcher):
         loop = asyncio.get_running_loop()
         synced = await self.sync_safe()
+        if self.offset > 0.3:
+            # 입구 단추는 PC 시계로 초록이 되는 것 같다(짐작, 12/14: 시계가 8초 빠른 PC에서 오픈 2초 전에 이미 초록) → 느린 시계면 늦게 켜질 수 있다
+            self.log(f"⚠ 이 PC 시계가 네이버보다 {self.offset:.1f}초 느려요 → [예약하기]가 늦게 켜질 수 있어요. 윈도우 설정 > 시간 및 언어 > "
+                     f"날짜 및 시간에서 [지금 동기화]를 눌러 주세요 (풍뎅이는 그대로 둬도 돼요).")
         auto = cfg["auto"]
         if auto:
             await self.warn_login()
@@ -6479,6 +6721,10 @@ class Worker(threading.Thread):
                 # (처음에 못 맞췄고 1분이 안 남았으면 바로 한 번 더. 새로고침 25초 전까지만: 맞추는 데 10초쯤, 안 되면 더 걸림)
                 if not await self.sync_safe(2 if left > RESYNC_BEFORE else 1):
                     self.log("서버시간을 다시 못 맞춰서 처음 값을 써요.")
+                for _ in range(2):      # 46차: 붐벼서 부정확하면 시간이 남는 동안 한두 번 더 잰다 (한 번에 10초쯤)
+                    if self.offset_err <= OFFSET_OK or t.timestamp() - (time.time() + self.offset) < 30 or not self.running.is_set():
+                        break
+                    await self.sync_safe(1)
                 if auto:
                     await self.warn_login()
             resynced = True
@@ -6542,10 +6788,10 @@ class Worker(threading.Thread):
             return
         loop = asyncio.get_running_loop()
         try:
-            off, _ = await loop.run_in_executor(None, measure_offset)
+            off, err = await loop.run_in_executor(None, measure_offset)
         except Exception:
             self.ui.q.put(("sync_fail", None))
             return
         if not self.running.is_set():
-            self.offset = off
-            self.ui.q.put(("offset", off))
+            self.keep_offset(off, err)
+            self.ui.q.put(("offset", self.offset))
