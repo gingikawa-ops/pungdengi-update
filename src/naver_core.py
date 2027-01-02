@@ -589,6 +589,36 @@ GATE_RETRY_SEC = 0.5      # (12/14 실제 오픈 뒤 2.5→0.5: 누름이 안 �
 GATE_HOLD_OFFS = (0.03, 0.12, 0.40)  # 정시 + 이만큼(초): 첫째·둘째·셋째 창 (시계 오차가 크면 더 벌린다, gate_slot)
 GATE_PROBE_MIN = 1.5      # 오픈까지 이보다 많이 남았으면 창 하나만 한 번 미리 눌러 본다 (혹시 미리 받아 주면 그게 가장 빠름, 되돌아와도 정시 전에 다시 준비됨)
 GATE_BLANK_SEC = 1.5      # 입구 화면이 하얗게 빈 채 기다리는 요청도 없으면 이만큼 뒤 다시 연다 (12/14 엣지: 100초 넘게 빈 화면에 멈춤)
+GATE_RETRY_NONE = 0.2     # 눌렀는데 사이트가 요청을 하나도 안 보냈으면(안 눌린 것) 이만큼 뒤 바로 다시 누른다 (47차, 처음 한 번. 그 뒤는 GATE_RETRY_SEC)
+GATE_BUSY_SHARE = 0.7     # 누른 뒤 보낸 요청에 답이 없을 때: 더 먼저 누른 창이 아직 기다리고 있으면 이 창은 이만큼마다 다시 누른다 (세 번 뒤부터는 2배씩)
+GATE_BUSY_MAX = 2.0       # 〃 가장 먼저 누른 창(또는 혼자인 창)은 그 요청을 끊지 않고 이만큼 기다린다 (되풀이할 때마다 2배. 12/14: 15초를 기다려 사람이 먼저 눌렀다)
+GATE_NAV_GAP = 0.15       # 누른 뒤 보낸 요청의 답이 방금 왔으면 순번 화면으로 넘어가기 시작할 틈 (이때 또 누르면 순번을 두 번 받는다)
+ENTRANCE_DIRECT = True    # 정시에 단추가 아직 회색이면 창 하나는 새로고침 대신 그 화면 안에서 순번 화면(…/entrance)으로 바로 넘어가 본다 (47차. 진짜 네이버 미확인: 막히면 입구로 되돌아오고, 안 먹으면 바로 새로고침)
+ENTRANCE_TRIES = 2        # 〃 오픈 한 번에 이만큼까지만
+ENTRANCE_CHECK_SEC = 3.0  # 〃 순번 화면 주소인데 이만큼 지나도 대기열 글자가 없으면 입구로 돌아간다
+# 47차: 입구 단추는 화면을 연 때의 '이 PC 시계'로 초록·회색을 정하는 것 같다(강한 짐작). 12/14 집 PC 시계가 8.1초 빨랐는데, 오픈 12초 전에 연 화면은
+# 회색, 2초 전에 연 화면은 초록이었다. 시계가 맞는 PC면 정시 뒤 새로고침하고 그려지기까지 0.2~0.7초(실제 기록 20여 번)를 잃는다.
+# → 오픈 직전 입구 화면 안의 시계만 12/14와 똑같이 8초 빠르게 해서 초록을 미리 켜 두고, 누르기는 그대로 서버시간 정시에 한다.
+# 순번을 줄지는 서버가 정한다(일찍 누르면 되돌려 보냄). 그 시계로 화면이 안 그려지면 끄고 다시 연다 (clock_reload).
+GATE_CLOCK_AHEAD = 8.0    # 0이면 안 함
+GATE_CLOCK_LOAD = 4.0     # 오픈 이만큼(초) 전에 그 창들의 입구를 한 번 새로 연다 (새로 열어야 단추 색을 다시 정함)
+CLOCK_JS = """(() => { try {
+  if (!location.hostname.startsWith('waiting.booking.') || window.__nbkClock) return;
+  const R = Date, S = %d, U = %d, n0 = R.now();
+  if (n0 < U - 30000 || n0 > U + 60000) return;
+  try { if (sessionStorage.getItem('nbkClockOff') === String(U)) return; } catch (e) {}
+  window.__nbkClock = S;
+  window.Date = new Proxy(R, {
+    construct: (t, a, n) => Reflect.construct(t, a.length ? a : [t.now() + S], n),
+    apply: () => new R(R.now() + S).toString(),
+    get: (t, k) => k === 'now' ? () => t.now() + S : Reflect.get(t, k)
+  });
+} catch (e) {} })()"""
+# 입구·순번 화면은 한 장짜리 앱(12/14 저장한 화면: /assets/index-….js 하나)이라, 주소만 바꾸고 알려 주면 새로 열지 않고 그 화면으로 넘어갈 수 있다
+ROUTE_JS = "(u) => { history.pushState(history.state, '', u); window.dispatchEvent(new PopStateEvent('popstate', {state: history.state})); }"
+ROUTE_WAIT = 0.08         # 〃 이만큼 안에 아무 요청도 안 나가면 안 먹은 것 → 입구를 새로 연다
+LOG_HOST_RE = re.compile(r"^(sentry|nlog|lcs|ntm|wcs|siape|tivan|log)\d*[.-]")     # 통계·오류 기록용 주소 (순번 요청이 아님)
+GATE_EARLY_RESET = 1.0    # 오픈 전에 미리 누른 창이 이만큼 그대로면 안 누른 창으로 되돌려 정시에 누른다
 GATE_BLANK_QUIET = 0.6    # 마지막 요청이 끝난 뒤 이만큼 계속 비어 있어야 흰 화면으로 본다
 OFFSET_OK = 0.06          # 서버시간 오차가 이보다 크면 오픈 1분 전에 더 잰다
 OPEN_WAIT_SEC = 60        # 대기열도 예약창도 안 보일 때 기다리는 시간
@@ -1259,6 +1289,22 @@ def waiting_kind(url):
     return "other"
 
 
+def entrance_url(url):
+    """입구 주소(…/waiting?…) → 순번 화면 주소(…/entrance?…). 입구가 아니면 None.
+    12/14 실제 기록: [예약하기]를 누르면 주소가 …/waiting?값 → …/entrance?같은 값 으로 바뀌었다."""
+    from urllib.parse import urlsplit, urlunsplit
+    if waiting_kind(url or "") != "gate":
+        return None
+    u = urlsplit(url)
+    return urlunsplit((u.scheme, u.netloc, u.path.rstrip("/")[:-len("waiting")] + "entrance", u.query, ""))
+
+
+def site_request(url):
+    """네이버 사이트 자체의 요청이면 True, 통계·오류 기록용이면 False."""
+    h = (re.match(r"^https?://([^/:?]+)", url or "") or [None, ""])[1]
+    return h.endswith("naver.com") and not LOG_HOST_RE.match(h)
+
+
 def dur(sec):
     """120 → '2분', 90 → '1.5분', 30 → '30초'."""
     return f"{sec / 60:g}분" if sec >= 60 else f"{sec:g}초"
@@ -1350,6 +1396,7 @@ GATE_JS = """async ([onGate, gatePat, waitMs, markOnly, errPat]) => {
     };
     const ready = b => !!b && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
         && !(/btn_booking/.test(b.className || '') && !/(^|\\s)active(\\s|$)/.test(b.className || ''));
+    const wall = () => Math.round(performance.timeOrigin + performance.now());     // (화면 안 시계 Date는 47차에 앞당길 수 있다)
     const end = Date.now() + waitMs;
     let seen = 0;
     // 화면이 바뀌는 순간(단추가 그려지거나 초록이 됨) 바로 다시 본다 (예전: 10ms마다 → 평균 5ms 늦음). 바뀜이 없어도 10ms마다.
@@ -1360,7 +1407,7 @@ GATE_JS = """async ([onGate, gatePat, waitMs, markOnly, errPat]) => {
         for (;;) {
             if (onGate || gx.test(txt())) {
                 const b = find();
-                if (b && !seen) seen = Date.now();
+                if (b && !seen) seen = wall();
                 if (ready(b)) {
                     closeErr();
                     if (markOnly) {
@@ -1369,8 +1416,8 @@ GATE_JS = """async ([onGate, gatePat, waitMs, markOnly, errPat]) => {
                         // 12/14 20:51: 단추 가운데 좌표와 시각도 돌려준다 → 파이썬이 그 자리를 바로 진짜 마우스로 누름(찾기 단계 생략),
                         // 그리고 '입구 화면을 연 때 → 단추가 보인 때 → 초록 확인 → 누름' 기록용
                         const r = b.getBoundingClientRect();
-                        return 'ready|' + (r.x + r.width / 2) + '|' + (r.y + r.height / 2) + '|' + Date.now() + '|'
-                            + Math.round(performance.timeOrigin) + '|' + (seen || Date.now());
+                        return 'ready|' + (r.x + r.width / 2) + '|' + (r.y + r.height / 2) + '|' + wall() + '|'
+                            + Math.round(performance.timeOrigin) + '|' + (seen || wall());
                     }
                     b.click();
                     return 'clicked';
@@ -2290,6 +2337,8 @@ class Worker(threading.Thread):
         self.gate_open_ts = None  # 오픈 시각(서버). 예약 대기 중에만 있음: 초록이 미리 켜지면 이때 맞춰 누른다 (46차)
         self.gate_holds = {}   # 창 이름 → (정시 뒤 몇 초, 누르기 작업)
         self.gate_probe = None # 오픈 전에 미리 눌러 본 창 이름 (한 번만)
+        self.gate_busy_n = {}  # 창 이름 → 답이 없어 다시 누른 횟수 (47차)
+        self.entrance_n, self.entrance_off, self.entrance_win = {}, False, None     # 순번 화면으로 바로 가기: 창마다 해 본 횟수, 그만두기, 정시에 할 창
         self.gate_green = None # 오픈 전에 초록을 처음 본 입구 화면이 열린 때 (이 뒤에 연 화면도 초록일 것)
         self.gate_tries = {}   # 창 이름 → [예약하기]를 누른 횟수 (홀수 번째 다시 누르기는 진짜 클릭으로)
         self.pre_load = {}     # 창 이름 → (보낸 때, 오픈 전 새로고침 작업, 보낸 서버 시각 글자): 응답이 아직 안 왔으면 버리지 않는다
@@ -2639,11 +2688,19 @@ class Worker(threading.Thread):
             page._gate_res = "held"
             return False        # 정시에 누르려고 준비 중 → 그 작업이 누른다
         last = self.gate_at.get(name, 0)
+        if (last and self.gate_open_ts and last + self.offset < self.gate_open_ts and time.time() - last >= GATE_EARLY_RESET
+                and waiting_kind(page.url) == "gate"):
+            self.gate_forget(name)
+            self.log(f"{name}: 오픈 전에 미리 눌렀는데 아무 일도 없어요 → 안 누른 것으로 보고 정시에 다시 눌러요.")
+            last = 0
         # 누른 뒤에 보낸 요청 중 아직 응답이 없는 것 (오래된 것·누르기 전 것은 빼고)
         # 12/14 실제 오픈: 예전엔 누른 뒤의 '모든' 요청(화면이 그리는 다른 요청 포함)을 순번 요청으로 봐서, 누름이 안 먹었는데도
         # 15초 동안 다시 안 눌렀다. 이제 누른 직후 0.5초 안에 보낸 요청만 본다 (그게 순번 발급 요청).
-        busy = name in self.gate_at and any(last - 0.05 <= t0 <= last + 0.5 and time.time() - t0 < 15
-                                            for t0 in list(getattr(page, "_net_reqs", {}).values()))
+        # 47차: 그래도 답이 영영 안 오는 요청이 하나 끼면 15초를 멈춰 있었다. 이제 통계·기록용 요청은 빼고, 오래 기다리지 않는다:
+        # 먼저 누른 창 하나는 요청을 끊지 않고 기다리고, 나머지 창이 번갈아 다시 누른다 (gate_busy_max).
+        # (다시 눌러도 순번을 잃지 않을 것으로 봄, 짐작: 12/14에 100초 늦게 누른 엣지도 다른 창과 같은 순서로 보였다)
+        sent, flying, ended = self.press_sent(page, last) if name in self.gate_at else (False, False, 0.0)
+        busy = flying and time.time() - last < self.gate_busy_max(name)
         err = ""
         if name in self.gate_at and time.time() - last < 15 and waiting_kind(page.url) == "gate" and not busy:
             # 눌렀는데 입구 화면 그대로 + 요청은 다 응답받음 + '일시적인 오류' 안내(알림창·화면) → 순번을 못 받은 것: 바로 다시 누른다
@@ -2663,10 +2720,16 @@ class Worker(threading.Thread):
                 if self.trace:
                     self.trace.note(name, f"순번 발급 오류 안내: {err[:60]}")
                 last = 0            # 아래 기다림을 건너뛴다
-        if time.time() - last < GATE_RETRY_SEC:     # 방금 눌렀으면 화면이 바뀔 틈을 준다 (두 번 눌러 순번을 다시 받지 않게)
+        gap = GATE_RETRY_SEC if sent or self.gate_tries.get(name, 0) > 1 else GATE_RETRY_NONE
+        if time.time() - last < gap:        # 방금 눌렀으면 화면이 바뀔 틈을 준다 (두 번 눌러 순번을 다시 받지 않게)
             return name in self.gate_at
+        if last and not flying and time.time() - ended < GATE_NAV_GAP:
+            return True     # 누른 뒤 보낸 요청의 답이 방금 옴 → 순번 화면으로 넘어가는 중일 수 있다
         if last and busy:
             return True     # 누른 뒤 보낸 요청이 아직 응답이 없음(붐벼서 느림) → 다시 누르면 순번을 또 받을 수 있어 기다린다
+        if last and flying and waiting_kind(page.url) == "gate":
+            self.gate_busy_n[name] = self.gate_busy_n.get(name, 0) + 1
+            self.log(f"{name}: 누른 지 {time.time() - last:.1f}초인데 답이 없어요 → 더 기다리지 않고 다시 눌러요.")
         # 입구 화면: waiting.booking.naver.com/bizes/…/waiting 의 [예약하기](button.btn_booking.active).
         # 이 화면에도 '동시 접속자가 많아 차례대로 입장합니다'가 있으니 대기열 글자로 거르면 안 된다 (예전 버그).
         kind = waiting_kind(page.url)
@@ -2685,6 +2748,8 @@ class Worker(threading.Thread):
             real, same = True, 0
         elif err and same < 2:
             real, same = last_real, same + 1
+        elif last_real and same < 1:
+            real, same = True, same + 1     # 47차: 진짜 클릭이 안 먹었으면 한 번 더 진짜 클릭 (진짜 네이버가 화면 안 누름을 무시할 수 있어서)
         else:
             real, same = not last_real, 0
         try:
@@ -2709,6 +2774,8 @@ class Worker(threading.Thread):
                     if self.gate_hold(name, page, info):
                         res = "held"
                 elif res == "ready" and info:
+                    if self.gate_open_ts and time.time() + self.offset < self.gate_open_ts and self.gate_probe is None:
+                        self.gate_probe = name      # 누르기 전에 적는다 (47차: 두 창이 거의 같이 초록이 되면 둘 다 미리 눌렀다)
                     try:
                         # 단추 가운데를 바로 진짜 마우스로 누른다 (Playwright 단추 찾기·확인 단계 없이: 약 0.05초 → 0.01초).
                         # 창이 가려지거나 최소화돼도 된다 (화면 그리기 주기를 기다리지 않음)
@@ -2730,7 +2797,7 @@ class Worker(threading.Thread):
                     except Exception:
                         # 진짜 클릭이 안 됨(안내 층에 가림 등) → 다음엔 다시 화면 안 클릭으로 (예전엔 계속 진짜 클릭만 하다 막혔다)
                         self.gate_tries[name] = tries + 1
-                        page._gate_real, page._gate_same = True, 0
+                        page._gate_real, page._gate_same = True, 9
                         raise
                     res = "clicked"
         except Exception as e:
@@ -2770,6 +2837,9 @@ class Worker(threading.Thread):
             tm = (f" · 입구 화면 연 뒤 {t_click - info[3]:.2f}초에 누름 (단추 보임 {info[4] - info[3]:.2f}초 → 초록 확인 "
                   f"{info[2] - info[3]:.2f}초 → 누름 +{(t_click - info[2]) * 1000:.0f}ms, {clicked_by})")
         page._gate_press_t = time.time()
+        if self.gate_open_ts and getattr(page, "_gate_req_n", 0) < 3:
+            page._gate_req_n = getattr(page, "_gate_req_n", 0) + 1
+            asyncio.ensure_future(self.gate_requests(name, page, page._gate_press_t))
         if first:
             self.log(f"{name}: 🎫 대기순번 발급 화면 → [예약하기] 눌렀어요" + (" (진짜 클릭)" if real else " (화면 안 클릭)")
                      + ". 이 창은 새로고침하지 않고 차례를 기다려요." + (f" 🎫 입구 기록{tm}" if tm else ""))
@@ -2858,6 +2928,187 @@ class Worker(threading.Thread):
             return False
         return not drawn and org >= self.gate_green and age < GATE_BLANK_SEC
 
+    def gate_forget(self, name):
+        """이 창을 '아직 [예약하기]를 안 누른 창'으로 되돌린다."""
+        for d in (self.gate_at, self.gate_tries, self.queued, self.gate_busy_n):
+            d.pop(name, None)
+        self.ui.q.put(("queue", dict(self.queued)))
+
+    @staticmethod
+    def press_sent(page, last):
+        """누른(last) 직후 0.5초 안에 사이트가 보낸 요청: (있음, 아직 답이 없는 것이 있음, 마지막 답이 온 때). 통계·기록용은 뺀다."""
+        hit = [x for x in list(getattr(page, "_site_reqs", ())) if last - 0.05 <= x["t"] <= last + 0.5]
+        nav = [x for x in list(getattr(page, "_site_reqs", ())) if x["nav"] and x["t"] > last + 0.5]     # 답을 받고 넘어가는 중
+        ends = [x["end"] for x in hit if x["end"]]
+        return bool(hit), any(not x["end"] for x in hit + nav), max(ends) if ends else 0.0
+
+    def gate_busy_max(self, name):
+        """누른 뒤 보낸 요청의 답을 몇 초까지 기다릴지. 더 먼저 누른 창이 기다리고 있으면 짧게 (그 창 요청은 살아 있으니 잃을 것이 없다)."""
+        at = self.gate_at.get(name, 0)
+        older = any(t < at and waiting_kind(p.url) == "gate" and not p.is_closed() and self.press_sent(p, t)[1]
+                    for n, p in self.pages for t in [self.gate_at.get(n)] if n != name and t)
+        k = self.gate_busy_n.get(name, 0)
+        return GATE_BUSY_SHARE * 2 ** min(3, max(0, k - 2)) if older else GATE_BUSY_MAX * 2 ** min(3, k)
+
+    def entrance_ok(self, name, page, most):
+        """지금 이 창이 단추를 안 기다리고 순번 화면 주소로 바로 가 볼 만하면 True (이 창은 most번까지)."""
+        ts = self.gate_open_ts
+        if not (ENTRANCE_DIRECT and ts) or self.entrance_off or sum(self.entrance_n.values()) >= ENTRANCE_TRIES:
+            return False
+        rel = time.time() + self.offset - ts
+        return (0 <= rel <= 3 and self.entrance_n.get(name, 0) < most and waiting_kind(page.url) == "gate" and name not in self.gate_at
+                and not any(waiting_kind(p.url) == "queue" for _, p in self.pages if not p.is_closed()))
+
+    def entrance_start(self, name, page, why):
+        """entrance_go를 따로 돌린다. 도는 동안 이 창은 '정시에 누르려고 준비 중'과 똑같이 다뤄 다른 곳에서 누르거나 새로고침하지 않는다."""
+        task = asyncio.ensure_future(self.entrance_go(name, page, why))
+        self.gate_holds[name] = (9, task)
+        return task
+
+    async def entrance_go(self, name, page, why):
+        """[예약하기]가 초록이 되길 기다리지 않고, 누르면 가게 되는 순번 화면으로 그 화면 안에서 바로 넘어간다. 순번 화면이면 True.
+        진짜 기록: 입구를 새로 열면 초록 단추가 보이기까지 0.2~0.7초 (12/14~16, 20여 번). 그 시간을 없애려는 것 (47차, 진짜 네이버 미확인).
+        안 받아 주면 입구로 되돌아오고, 안 먹으면 입구를 새로 연다(예전과 같은 길)."""
+        gate, url = page.url, entrance_url(page.url)
+        if not url:
+            return False
+        self.entrance_n[name] = self.entrance_n.get(name, 0) + 1
+        t = time.time()
+        if self.trace:
+            self.trace.note(name, "순번 화면으로 바로 가기")
+        ok = await self.entrance_route(page, url, t)
+        kind, took = waiting_kind(page.url), time.time() - t
+        head = f"{name}: 🎫 순번 화면으로 바로 가기 ({why}, 정시 {t + self.offset - self.gate_open_ts:+.3f}초에, {took * 1000:.0f}ms)"
+        if ok and kind == "queue":
+            self.gate_at[name], self.gate_tries[name] = t, 1
+            self.queued[name] = None
+            page._gate_real, page._gate_same, page._gate_doc, page._gate_press_t = True, 0, None, t
+            self.ui.q.put(("queue", dict(self.queued)))
+            self.log(head + " → 순번 화면이 열렸어요. 이 창은 새로고침하지 않고 차례를 기다려요.")
+            asyncio.ensure_future(self.entrance_check(name, page, gate, t))
+            return True
+        if ok:
+            self.log(head + " → " + ("입구로 되돌아왔어요. 초록이 보이는 대로 눌러요." if kind == "gate" else f"다른 화면이 열렸어요 ({page.url.split('?')[0][-60:]})."))
+            return False
+        self.entrance_off = True
+        self.log(head + " → 안 먹어요. 평소처럼 입구를 새로 열어요.")
+        try:
+            await page.goto(gate, wait_until="commit", timeout=10000)
+        except Exception as e:
+            self.log(f"{name}: 입구를 새로 못 열었어요 ({e.__class__.__name__}) → 다음 차례에 다시 해요.")
+        return False
+
+    async def entrance_route(self, page, url, t):
+        """새로 열지 않고 그 화면 안에서 순번 화면으로 넘어가 본다. 사이트가 반응했으면 True (결과는 1초까지 보고 돌아온다), 안 먹었으면 False."""
+        self.track_net(page)
+        try:
+            await asyncio.wait_for(page.evaluate(ROUTE_JS, url), 0.5)
+        except Exception:
+            return False
+        t1 = time.time()
+        while not self.press_sent(page, t)[0]:
+            if time.time() - t1 > ROUTE_WAIT or page.is_closed():
+                return False
+            await asyncio.sleep(0.004)
+        while time.time() - t < 1.0 and waiting_kind(page.url) == "queue" and not page.is_closed():
+            try:
+                text = await asyncio.wait_for(page.evaluate("() => document.body ? document.body.innerText : ''"), 0.3)
+                if parse_queue(text)[0]:
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.01)
+        return True
+
+    async def clock_ahead(self, open_ts):
+        """오픈 직전에 여는 입구 화면 안의 시계를 서버보다 GATE_CLOCK_AHEAD초 빠르게 (창이 여럿이면 하나는 그대로). 오픈 전 화면에만 듣는다."""
+        shift = self.offset + GATE_CLOCK_AHEAD      # 이 PC 시계가 벌써 빠르면 그만큼 덜
+        if not GATE_CLOCK_AHEAD or shift < 1.0:
+            return
+        names, until = [], round((open_ts - self.offset) * 1000)
+        for n, p in self.pages:
+            if p.is_closed():
+                continue
+            try:
+                await asyncio.wait_for(p.add_init_script(CLOCK_JS % (round(shift * 1000), until)), 2)
+                names.append(n)
+            except Exception as e:
+                self.log(f"{n}: 입구 화면 시계를 못 맞췄어요 ({e.__class__.__name__}) → 이 창은 평소대로 해요.")
+        if names:
+            self.log(f"⏰ 입구 화면 안의 시계만 {GATE_CLOCK_AHEAD:g}초 빠르게 해 둬요 ({'·'.join(names)}) → [예약하기]가 오픈 전에 미리 초록이 되면 "
+                     f"정시에 바로 눌러요 (12/14에 시계가 8초 빠른 PC에서 그랬어요).")
+            self.clock_task = asyncio.ensure_future(self.clock_reload(names, open_ts, until))
+
+    async def clock_reload(self, names, open_ts, until):
+        """오픈 GATE_CLOCK_LOAD초 전에 입구를 한 번 새로 연다 (시계를 앞당긴 화면으로). 단추가 안 그려지면 시계를 되돌려 다시 연다."""
+        if open_ts - (time.time() + self.offset) < 1.0 or not await self.wait_until(open_ts - GATE_CLOCK_LOAD):
+            return
+
+        async def one(n, p):
+            h = self.gate_holds.get(n)
+            if p.is_closed() or waiting_kind(p.url) != "gate" or n in self.queued or n in self.gate_at or (h and not h[1].done()):
+                return
+            try:
+                await p.reload(wait_until="commit", timeout=8000)
+                seen, t_end = None, open_ts - 1.9
+                while time.time() + self.offset < t_end and waiting_kind(p.url) == "gate" and n not in self.gate_at:
+                    try:
+                        seen = await asyncio.wait_for(p.evaluate(
+                            "() => { const b = document.querySelector('button.btn_booking, button[data-nlog-area=\"bok_waiting.booking\"]');"
+                            " return b ? (/(^|\\s)active(\\s|$)/.test(b.className) && !b.disabled ? 'green' : 'grey') : null; }"), 0.5)
+                    except Exception:
+                        seen = None
+                    if seen:
+                        self.log(f"{n}: (확인용) 시계를 앞당긴 입구 단추: " + ("초록 → 이 PC 시계로 정하는 게 맞는 것 같아요." if seen == "green"
+                                 else "그대로 회색 → 시계로 정하는 게 아닌 것 같아요. 평소처럼 정시에 새로 열어요."))
+                        return
+                    await asyncio.sleep(0.05)
+                if not seen and n not in self.gate_at and waiting_kind(p.url) == "gate" and time.time() + self.offset < open_ts - 1.0:
+                    self.log(f"{n}: 시계를 앞당긴 입구가 안 그려져요 → 시계를 되돌리고 다시 열어요.")
+                    await asyncio.wait_for(p.evaluate("(u) => sessionStorage.setItem('nbkClockOff', String(u))", until), 0.5)
+                    await p.reload(wait_until="commit", timeout=8000)
+            except Exception as e:
+                self.log(f"{n}: 오픈 전에 입구를 새로 못 열었어요 ({e.__class__.__name__}).")
+        await asyncio.gather(*(one(n, p) for n, p in self.pages if n in names))
+
+    async def gate_requests(self, name, page, t):
+        """(확인용) [예약하기]를 누르면 사이트가 보내는 요청의 모양만 남긴다 (방식·주소 길·상태·걸린 시간. 값은 안 남김). 다음에 더 빠른 길을 찾으려고."""
+        await asyncio.sleep(1.5)
+        out = []
+        for x in list(getattr(page, "_site_reqs", ())):
+            if t - 0.05 <= x["t"] <= t + 1.3:
+                try:
+                    st = (await asyncio.wait_for(x["r"].response(), 0.3)).status if x["end"] else "답 없음"
+                except Exception:
+                    st = "?"
+                u = re.sub(r"[0-9]{4,}", "N", re.sub(r"^https?://([^/?#]+)([^?#]*).*$", r"\1\2", x["r"].url))[:110]
+                op = re.search(r"[?&]opName=(\w+)", x["r"].url)
+                out.append(f"+{x['t'] - t:.3f} {x['r'].method} {u}{'?opName=' + op.group(1) if op else ''} {st}"
+                           + (f" {(x['end'] - x['t']) * 1000:.0f}ms" if x["end"] else "") + (" (화면 이동)" if x["nav"] else ""))
+        self.log(f"{name}: (확인용) 입구를 누른 뒤 사이트가 보낸 요청 {len(out)}개" + (": " + " / ".join(out[:8]) if out else ""))
+
+    async def entrance_check(self, name, page, gate, t):
+        """바로 간 순번 화면이 진짜 대기열인지 글자로 확인한다. ENTRANCE_CHECK_SEC 안에 대기열 글자가 없으면 입구로 돌아가 단추를 누른다."""
+        t_end, text = time.time() + ENTRANCE_CHECK_SEC, ""
+        while self.running.is_set() and not page.is_closed() and waiting_kind(page.url) == "queue" and self.gate_at.get(name) == t:
+            try:
+                text = await asyncio.wait_for(page.evaluate("() => document.body ? document.body.innerText : ''"), 0.5)
+            except Exception:
+                text = ""
+            if parse_queue(text)[0]:
+                self.log(f"{name}: 🎫 대기열 화면이 맞아요 (바로 간 순번 화면, {time.time() - t:.2f}초 만에 확인).")
+                return
+            if time.time() > t_end and (text.strip() or time.time() > t_end + 3):
+                self.entrance_off = True
+                self.log(f"{name}: 순번 화면 주소인데 대기열 글자가 없어요 ('{' '.join(text.split())[:40]}') → 입구로 돌아가 [예약하기]를 눌러요.")
+                self.gate_forget(name)
+                try:
+                    await page.goto(gate, wait_until="commit", timeout=10000)
+                except Exception:
+                    pass
+                return
+            await asyncio.sleep(0.05)
+
     async def gate_bounced(self, name, page):
         """누른 뒤 순번 화면이 아니라 입구 화면이 새로 열렸으면(되돌아옴) 이 창을 '아직 안 누른 창'으로 되돌린다. 되돌렸으면 True.
         12/14 실제: 되돌아온 뒤에도 '순번을 기다리는 창'으로 알고 아무것도 안 했다 (크롬은 초록 단추 앞에서, 엣지는 빈 화면에서)."""
@@ -2871,10 +3122,7 @@ class Worker(threading.Thread):
         old, org = getattr(page, "_gate_doc", None), time.time() - age      # org: 지금 화면이 열린 때
         if (abs(doc - old) < 0.02) if old else (org <= last - 0.02):
             return False        # 같은 화면에서 주소만 바뀐 것 (화면 열린 때끼리 견줌: 그 사이 윈도우가 시계를 고쳐도 맞게)
-        self.gate_at.pop(name, None)
-        self.gate_tries.pop(name, None)
-        self.queued.pop(name, None)
-        self.ui.q.put(("queue", dict(self.queued)))
+        self.gate_forget(name)
         page._gate_back_at = org
         early = bool(self.gate_open_ts) and last + self.offset < self.gate_open_ts
         self.log(f"{name}: ↩ [예약하기]를 눌렀는데 {org - last:.2f}초 뒤 입구 화면으로 되돌아왔어요"
@@ -2892,7 +3140,7 @@ class Worker(threading.Thread):
         except Exception:
             return False
         now = time.time()
-        pend = not done or any(now - t0 < 15 for t0 in list(getattr(page, "_net_reqs", {}).values()))
+        pend = not done or any(now - age - 0.05 <= t0 for t0 in list(getattr(page, "_net_reqs", {}).values()))   # (이 화면이 보낸 것만)
         if n or pend or getattr(page, "_blank_doc", 0.0) < now - age - 0.05:
             page._blank_doc = now       # 이때부터 '조용한데 비어 있음'을 잰다 (글자가 있거나, 요청이 오가거나, 새로 연 화면이면 다시)
         # 자료가 막 도착해 그려지기 직전(0.02초)에 비었다고 보고 다시 열면 순번을 통째로 늦춘다 (경쟁 판 4602) → 0.6초 이어질 때만
@@ -2940,6 +3188,11 @@ class Worker(threading.Thread):
         page.on("framenavigated", nav)
 
         def up(r, pg=page):
+            nav = r.resource_type == "document"
+            if (nav or r.resource_type in ("fetch", "xhr")) and site_request(r.url):
+                # 47차: 사이트 자체 요청만 따로 (누른 것이 먹었는지·답을 기다리는 중인지 press_sent가 봄)
+                rec = {"t": time.time(), "end": 0.0, "nav": nav, "r": r}
+                pg._site_reqs = [x for x in getattr(pg, "_site_reqs", []) if time.time() - x["t"] < 20][-60:] + [rec]
             if r.resource_type in ("fetch", "xhr"):
                 pg._net_reqs[r] = time.time()
                 # 12/14 팝콘 방식: 사이트가 보낸 일정(schedule) 요청을 기억해 두고, 취소표 확인 때 화면 안에서 그대로 다시 부른다
@@ -2982,6 +3235,9 @@ class Worker(threading.Thread):
 
         def down(r, pg=page):
             pg._net_reqs.pop(r, None)
+            for x in getattr(pg, "_site_reqs", ()):
+                if x["r"] is r and not x["end"]:
+                    x["end"] = time.time()
             if r.resource_type in ("fetch", "xhr"):
                 pg._net_done = time.time()      # 사이트 요청의 응답이 온 때 (결과 기다리기를 바로 깨우려고, wake_wait)
         def got(resp, pg=page):
@@ -4315,6 +4571,10 @@ class Worker(threading.Thread):
         offs = [0.0] * n
         for k, o in zip(slots, open_offsets(n, early)):
             offs[k] = o
+        if ENTRANCE_DIRECT and gate_mode and n >= 3:
+            # 47차: 셋째 창은 (정시에도 단추가 회색이면) 새로고침 전에 순번 화면으로 바로 넘어가 본다. 안 되면 원래 차례(+0.10초)쯤에 새로 여는 셈이라
+            # 잃을 것이 거의 없다. 둘째 창(+0.01초)으로 하면 안 먹을 때 0.1초 늦어졌다 (gate·chaos_gate_drop·gate_rush).
+            self.entrance_win, offs[slots[2]] = order[slots[2]][0], self.gate_slot(0)
         plan = ", ".join(f"{nm} " + f"{datetime.datetime.fromtimestamp(open_ts + o):%H:%M:%S.%f}"[:-4]
                          for (nm, _), o in zip(order, offs))
         if n > 1:
@@ -4447,6 +4707,11 @@ class Worker(threading.Thread):
         if await self.green_coming(page):
             self.log(f"{name}: 방금 연 입구 화면이 그려지는 중이고 다른 창은 벌써 초록이에요 → 버리지 않고 그려지는 대로 눌러요.")
             return "", 0.0, time.time()
+        if name == self.entrance_win and self.entrance_ok(name, page, 1):
+            t = time.time()
+            if not await self.entrance_start(name, page, "단추가 아직 회색"):
+                t = max(t, getattr(page, "_nav_at", 0.0) - 0.05)     # 되돌아오며 새로 열린 때부터 다시 센다 (막 열린 입구를 또 새로고침하지 않게)
+            return "전체", time.time() - t, t
         pre = self.pre_load.get(name)
         if pre and not pre[1].done():
             t0, task, sent = pre
@@ -4863,7 +5128,7 @@ class Worker(threading.Thread):
                     # 12/14 16:01: 취소표 잡기에서도 입구에서 누름이 안 먹었으면 0.5초 뒤 바로 다시 (예전: 1초 차례라 1.3초 뒤)
                     u0, until = page.url, time.time() + (0.2 if (open_mode or wk == "gate") else 1)
                     g = self.gate_at.get(name)
-                    if g and wk == "gate" and time.time() - g < GATE_RETRY_SEC:
+                    if g and wk == "gate" and time.time() - g < GATE_BUSY_MAX + 1:
                         # 입구에서 눌렀는데 아직 입구 화면 → 순번 발급 '오류' 안내면 다시 누를 수 있는 때(누른 뒤 GATE_ERR_GAP)에
                         # 바로 보고, 그 뒤로는 0.05초마다 본다 (화면 안 확인만, 요청 없음). 12/13 훈련: 예전엔 0.2초 차례라
                         # 오류 안내를 평균 0.1초 늦게 알아채 다시 누르기가 늦었다 (수만 명이면 그 사이 수백 명이 앞선다).
@@ -6650,6 +6915,9 @@ class Worker(threading.Thread):
         self.gate_at.clear()
         self.gate_tries.clear()
         self.gate_holds.clear()
+        self.gate_busy_n.clear()
+        self.entrance_n, self.entrance_off, self.entrance_win = {}, False, None
+        self.clock_task = None
         self.gate_open_ts, self.gate_probe, self.gate_green = targets[-1].timestamp(), None, None
         keep_awake(True)
         watcher = asyncio.ensure_future(self.watch_queue(targets[0].timestamp(), targets[-1].timestamp()))
@@ -6727,6 +6995,11 @@ class Worker(threading.Thread):
                     await self.sync_safe(1)
                 if auto:
                     await self.warn_login()
+            if not resynced and auto:
+                try:
+                    await self.clock_ahead(targets[-1].timestamp())
+                except Exception as e:
+                    self.log(f"입구 화면 시계 맞추기 실패 ({e.__class__.__name__}) → 평소대로 해요.")
             resynced = True
             self.hot = True
             if TRACE_ON and (self.trace is None or not self.trace.on or self.trace.open_ts != targets[-1].timestamp()):
